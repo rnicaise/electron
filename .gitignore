@@ -22,3 +22,11 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+# Data files
+data/*.csv
+data/*.json
+data/*.mp4
+data/*.png
+
+# Python notebooks
+help/

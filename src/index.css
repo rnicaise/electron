@@ -8,8 +8,14 @@
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 
-  --bg: radial-gradient(circle at top, #f5f7ff 0%, #e2e8f7 28%, #cdd5eb 60%, #b8c4e0 100%);
-  --panel: rgba(12, 18, 28, 0.92);
+  --bg: radial-gradient(
+    circle at top,
+    #525b78 0%,
+    #454d66 30%,
+    #3a4256 60%,
+    #313848 100%
+  );
+  --panel: rgba(60, 72, 95, 0.55);
   --ink: #dfe7f5;
   --ink-strong: #f8f9ff;
   --muted: rgba(223, 231, 245, 0.7);
