@@ -2,6 +2,7 @@ import { useMemo, useRef, useState, useEffect } from "react";
 import Plot from "react-plotly.js";
 import Plotly from "plotly.js-dist-min";
 import Papa from "papaparse";
+import freejumpLogo from "./assets/logo.svg";
 import "./App.css";
 
 const formatTime = (seconds) => {
@@ -41,6 +42,78 @@ const parseDateTimeMs = (dateText, timeText) => {
     Number.isNaN(ms) ? 0 : ms,
   );
   return Number.isNaN(dt.getTime()) ? null : dt.getTime();
+};
+
+// Parser les fichiers .dat binaires (format HSD 2.0.0)
+const parseDatFiles = async (folderPath, accSensitivity, gyroSensitivity, odrHz) => {
+  try {
+    const accBuffer = await window.electronAPI.readBinaryFile(`${folderPath}/lsm6dsv16x_acc.dat`);
+    const gyroBuffer = await window.electronAPI.readBinaryFile(`${folderPath}/lsm6dsv16x_gyro.dat`);
+
+    if (!accBuffer || !gyroBuffer) {
+      return null;
+    }
+
+    const dataPoints = [];
+    const bytesPerSample = 6;
+    const accView = new DataView(accBuffer);
+    const gyroView = new DataView(gyroBuffer);
+
+    const numSamples = Math.min(
+      Math.floor(accBuffer.byteLength / bytesPerSample),
+      Math.floor(gyroBuffer.byteLength / bytesPerSample),
+    );
+
+    console.log(`Parsing .dat: ${numSamples} échantillons`);
+    console.log(`Taille acc buffer: ${accBuffer.byteLength} bytes, gyro: ${gyroBuffer.byteLength} bytes`);
+
+    for (let i = 0; i < numSamples; i++) {
+      const offset = i * bytesPerSample;
+
+      const accX = accView.getInt16(offset, true) * accSensitivity * 1000;
+      const accY = accView.getInt16(offset + 2, true) * accSensitivity * 1000;
+      const accZ = accView.getInt16(offset + 4, true) * accSensitivity * 1000;
+
+      const gyroX = gyroView.getInt16(offset, true) * gyroSensitivity * 1000;
+      const gyroY = gyroView.getInt16(offset + 2, true) * gyroSensitivity * 1000;
+      const gyroZ = gyroView.getInt16(offset + 4, true) * gyroSensitivity * 1000;
+
+      const timeS = i / odrHz;
+
+      dataPoints.push({
+        timeS,
+        accX,
+        accY,
+        accZ,
+        gyroX,
+        gyroY,
+        gyroZ,
+      });
+    }
+
+    console.log(`Total: ${dataPoints.length} échantillons parsés`);
+
+    if (!dataPoints.length) {
+      return null;
+    }
+
+    return {
+      times: dataPoints.map((d) => d.timeS),
+      accX: dataPoints.map((d) => d.accX),
+      accY: dataPoints.map((d) => d.accY),
+      accZ: dataPoints.map((d) => d.accZ),
+      magnitude: dataPoints.map((d) =>
+        Math.sqrt(d.accX * d.accX + d.accY * d.accY + d.accZ * d.accZ),
+      ),
+      gyroX: dataPoints.map((d) => d.gyroX),
+      gyroY: dataPoints.map((d) => d.gyroY),
+      gyroZ: dataPoints.map((d) => d.gyroZ),
+      sampleRate: odrHz,
+    };
+  } catch (err) {
+    console.error("Erreur lors du parsing des fichiers .dat:", err);
+    return null;
+  }
 };
 
 const parseCsv = (text) => {
@@ -98,7 +171,6 @@ const parseCsv = (text) => {
     return null;
   }
 
-  // Trier par timestamp (important pour les fichiers AQTech non triés)
   dataPoints.sort((a, b) => a.timeMs - b.timeMs);
 
   const rawTimes = dataPoints.map((d) => d.timeMs);
@@ -110,8 +182,6 @@ const parseCsv = (text) => {
   const gyroZ = dataPoints.map((d) => d.gyroZ);
 
   const t0 = rawTimes[0];
-
-  // Format normal: timestamp en millisecondes
   const times = rawTimes.map((t) => (t - t0) / 1000);
 
   const diffs = times
@@ -120,7 +190,6 @@ const parseCsv = (text) => {
     .filter((t) => t > 0);
   const sampleRate = diffs.length ? 1 / median(diffs) : 0;
 
-  // Calcul de la magnitude totale
   const magnitude = accX.map((ax, i) => {
     const ay = accY[i] || 0;
     const az = accZ[i] || 0;
@@ -147,6 +216,215 @@ const toSeconds = (value) => {
   return Number.isNaN(dt.getTime()) ? 0 : dt.getTime() / 1000;
 };
 
+const isPlainObject = (value) =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+const normalizeSamplePath = (rawPath = "") => {
+  if (typeof rawPath !== "string" || rawPath.length === 0) return "";
+  const replaced = rawPath.replace(/\\/g, "/");
+  if (replaced.length <= 1) return replaced;
+  return replaced.replace(/\/+$/, "");
+};
+
+const deriveSyncInfo = (rawPath) => {
+  if (!rawPath) return null;
+  const normalized = normalizeSamplePath(rawPath);
+  if (!normalized) return null;
+  const usesBackslash = rawPath.includes("\\");
+  const isCsv = /\.csv$/i.test(normalized);
+  const segments = normalized.split("/");
+  const sampleKey = segments[segments.length - 1] || normalized;
+  const directory = isCsv ? segments.slice(0, -1).join("/") : normalized;
+  const syncNormalized = directory ? `${directory}/freejump.json` : "freejump.json";
+  const legacyNormalized = isCsv
+    ? normalized.replace(/\.csv$/i, ".json")
+    : `${normalized}/annotations.json`;
+  const convertSlashes = (value) =>
+    usesBackslash ? value.replace(/\//g, "\\") : value;
+
+  return {
+    sampleKey,
+    syncFilePath: convertSlashes(syncNormalized),
+    legacyPath: convertSlashes(legacyNormalized),
+  };
+};
+
+const extractSyncEntry = (content, sampleKey) => {
+  if (!isPlainObject(content)) return null;
+  if (isPlainObject(content.datasets) && content.datasets[sampleKey]) {
+    return content.datasets[sampleKey];
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(content, "annotations") ||
+    Object.prototype.hasOwnProperty.call(content, "offset") ||
+    Object.prototype.hasOwnProperty.call(content, "csv2Offset")
+  ) {
+    return content;
+  }
+  return null;
+};
+
+const syncWriteQueues = new Map();
+
+const enqueueSyncWrite = (filePath, task) => {
+  if (!filePath) return Promise.resolve();
+  const previous = syncWriteQueues.get(filePath) || Promise.resolve();
+  const next = (async () => {
+    try {
+      await previous;
+    } catch {
+      // Ignore previous errors to keep the queue flowing
+    }
+    await task();
+  })();
+
+  syncWriteQueues.set(filePath, next);
+
+  return next
+    .catch((error) => {
+      console.error("[freejump] Unable to write sync file:", error);
+    })
+    .finally(() => {
+      if (syncWriteQueues.get(filePath) === next) {
+        syncWriteQueues.delete(filePath);
+      }
+    });
+};
+
+const readSyncEntry = async (samplePath) => {
+  if (!samplePath || !window.electronAPI?.readJsonFile) return null;
+  const info = deriveSyncInfo(samplePath);
+  if (!info) return null;
+
+  try {
+    const syncContent = await window.electronAPI.readJsonFile(
+      info.syncFilePath,
+    );
+    const entry = extractSyncEntry(syncContent, info.sampleKey);
+    if (entry) {
+      return entry;
+    }
+  } catch (error) {
+    console.error("[freejump] Unable to read sync file:", error);
+  }
+
+  if (!info.legacyPath) return null;
+
+  try {
+    return await window.electronAPI.readJsonFile(info.legacyPath);
+  } catch (error) {
+    console.error("[freejump] Unable to read legacy sync file:", error);
+    return null;
+  }
+};
+
+const writeSyncEntry = async (samplePath, payload) => {
+  if (!samplePath || !payload) return;
+  const api = window.electronAPI;
+  if (!api?.writeJsonFile || !api?.readJsonFile) return;
+  const info = deriveSyncInfo(samplePath);
+  if (!info?.syncFilePath) return;
+
+  const entry = {
+    ...payload,
+    sampleKey: info.sampleKey,
+    samplePath,
+    updatedAt: Date.now(),
+  };
+
+  await enqueueSyncWrite(info.syncFilePath, async () => {
+    const currentContent = await api.readJsonFile(info.syncFilePath);
+    const base = isPlainObject(currentContent) ? currentContent : {};
+    const existingDatasets = isPlainObject(base.datasets) ? base.datasets : {};
+    const datasets = {
+      ...existingDatasets,
+      [info.sampleKey]: entry,
+    };
+    const {
+      datasets: _ignored,
+      annotations: _legacyAnnotations,
+      offset: _legacyOffset,
+      csv2Offset: _legacyCsv2Offset,
+      ...rest
+    } = base;
+    const nextContent = {
+      ...rest,
+      datasets,
+      updatedAt: Date.now(),
+    };
+    await api.writeJsonFile(info.syncFilePath, nextContent);
+  });
+};
+
+const PHASE_PRESETS = [
+  { value: "pas", label: "Pas", color: "rgba(47, 140, 255, 0.18)" },
+  { value: "trot", label: "Trot", color: "rgba(255, 196, 46, 0.2)" },
+  { value: "galop", label: "Galop", color: "rgba(43, 191, 106, 0.24)" },
+  { value: "saut", label: "Saut", color: "rgba(252, 91, 63, 0.22)" },
+  {
+    value: "transition",
+    label: "Transition",
+    color: "rgba(139, 123, 255, 0.24)",
+  },
+  { value: "autre", label: "Autre", color: "rgba(255,255,255,0.14)" },
+];
+
+const DEFAULT_PHASE = "galop";
+const MIN_INTERVAL_WIDTH = 0.01;
+
+const phaseColorMap = PHASE_PRESETS.reduce((acc, preset) => {
+  acc[preset.value] = preset.color;
+  return acc;
+}, {});
+
+const getPhaseColor = (phaseType) =>
+  phaseColorMap[phaseType] || "rgba(255, 255, 255, 0.12)";
+
+const getPhaseLabel = (phaseType) => {
+  const preset = PHASE_PRESETS.find((item) => item.value === phaseType);
+  return preset ? preset.label : phaseType || "Phase";
+};
+
+const createPhaseId = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+const normalizePhaseEntry = (entry) => {
+  if (!entry) return null;
+
+  const rawStart = Number(entry.start ?? entry.time ?? entry.begin);
+  const rawEnd = Number(entry.end ?? entry.finish ?? entry.time);
+
+  if (!Number.isFinite(rawStart)) return null;
+  let start = rawStart;
+  let end = Number.isFinite(rawEnd) ? rawEnd : rawStart + MIN_INTERVAL_WIDTH;
+  if (end < start) {
+    [start, end] = [end, start];
+  }
+  if (end - start < MIN_INTERVAL_WIDTH) {
+    end = start + MIN_INTERVAL_WIDTH;
+  }
+
+  return {
+    id: entry.id || createPhaseId(),
+    start,
+    end,
+    phaseType: entry.phaseType || entry.phase || entry.category || DEFAULT_PHASE,
+    note:
+      typeof entry.note === "string"
+        ? entry.note
+        : typeof entry.text === "string"
+          ? entry.text
+          : "",
+  };
+};
+
+const normalizePhases = (rawEntries) => {
+  if (!Array.isArray(rawEntries)) return [];
+  return rawEntries
+    .map(normalizePhaseEntry)
+    .filter(Boolean)
+    .sort((a, b) => b.start - a.start);
+};
+
 function App() {
   const videoRef = useRef(null);
   const [csvPath, setCsvPath] = useState("");
@@ -155,13 +433,19 @@ function App() {
   const [series, setSeries] = useState(null);
   const [series2, setSeries2] = useState(null);
   const [currentTime, setCurrentTime] = useState(0);
-  const [note, setNote] = useState("");
   const [annotations, setAnnotations] = useState([]);
   const [annotations2, setAnnotations2] = useState([]);
+  const [phaseType, setPhaseType] = useState(DEFAULT_PHASE);
+  const [phaseNote, setPhaseNote] = useState("");
+  const [editingPhaseId, setEditingPhaseId] = useState(null);
+  const [pendingStart, setPendingStart] = useState(null);
+  const [pendingEnd, setPendingEnd] = useState(null);
+  const [annotationError, setAnnotationError] = useState("");
   const [error, setError] = useState("");
   const [videoError, setVideoError] = useState("");
   const [videoOffset, setVideoOffset] = useState(0);
   const [videoOffset2, setVideoOffset2] = useState(0);
+  const [csv2Offset, setCsv2Offset] = useState(0);
   const [syncGraphTab, setSyncGraphTab] = useState("acc");
   const [visibleAccTraces, setVisibleAccTraces] = useState({
     ax: true,
@@ -193,8 +477,8 @@ function App() {
 
   const timesDate2 = useMemo(() => {
     if (!series2) return [];
-    return series2.times.map((t) => new Date(t * 1000));
-  }, [series2]);
+    return series2.times.map((t) => new Date((t + csv2Offset) * 1000));
+  }, [series2, csv2Offset]);
 
   const duration = useMemo(() => {
     if (!series) return 0;
@@ -216,6 +500,95 @@ function App() {
     setCurrentTime(csvTimeSeconds);
   };
 
+  const clearPhaseDraft = () => {
+    setPendingStart(null);
+    setPendingEnd(null);
+    setPhaseNote("");
+    setAnnotationError("");
+    setEditingPhaseId(null);
+  };
+
+  const markPhaseStart = () => {
+    setPendingStart(currentTime);
+    setAnnotationError("");
+  };
+
+  const markPhaseEnd = () => {
+    setPendingEnd(currentTime);
+    setAnnotationError("");
+  };
+
+  const beginEditingPhase = (entry) => {
+    if (!entry) return;
+    setEditingPhaseId(entry.id);
+    setPhaseType(entry.phaseType || DEFAULT_PHASE);
+    setPhaseNote(entry.note || "");
+    setPendingStart(typeof entry.start === "number" ? entry.start : null);
+    setPendingEnd(typeof entry.end === "number" ? entry.end : null);
+    setAnnotationError("");
+    if (typeof entry.start === "number") {
+      seekTo(entry.start);
+    }
+  };
+
+  const deleteCurrentPhase = () => {
+    if (!editingPhaseId) return;
+    setAnnotations((prev) =>
+      prev.filter((phase) => phase.id !== editingPhaseId),
+    );
+    clearPhaseDraft();
+  };
+
+  const savePhaseAnnotation = () => {
+    setAnnotationError("");
+    if (!series) {
+      setAnnotationError("Charge un CSV ou dossier .DAT avant d'annoter.");
+      return;
+    }
+    if (pendingStart === null || pendingEnd === null) {
+      setAnnotationError("Sélectionne un début et une fin.");
+      return;
+    }
+
+    let start = pendingStart;
+    let end = pendingEnd;
+    if (end < start) {
+      [start, end] = [end, start];
+    }
+
+    if (end - start < MIN_INTERVAL_WIDTH) {
+      setAnnotationError("L'intervalle doit durer au moins 0,01s.");
+      return;
+    }
+
+    const normalizedNote = phaseNote.trim();
+
+    if (editingPhaseId) {
+      setAnnotations((prev) =>
+        prev
+          .map((phase) =>
+            phase.id === editingPhaseId
+              ? { ...phase, start, end, phaseType, note: normalizedNote }
+              : phase,
+          )
+          .sort((a, b) => b.start - a.start),
+      );
+      clearPhaseDraft();
+      return;
+    }
+
+    const entry = {
+      id: createPhaseId(),
+      start,
+      end,
+      phaseType,
+      note: normalizedNote,
+    };
+
+    setAnnotations((prev) => [entry, ...prev].sort((a, b) => b.start - a.start));
+    clearPhaseDraft();
+  };
+
   // Mise à jour du marqueur quand l'offset change
   useEffect(() => {
     if (!videoRef.current) return;
@@ -224,27 +597,24 @@ function App() {
     setCurrentTime(csvTime);
   }, [videoOffset]);
 
-  // Sauvegarde automatique des annotations et de l'offset pour CSV 1
+  // Sauvegarde automatique des métadonnées dans freejump.json (CSV / DAT principal)
   useEffect(() => {
     if (!csvPath) return;
-    const annotationsPath = csvPath.replace(/\.csv$/i, ".json");
-    const data = {
+    writeSyncEntry(csvPath, {
       offset: videoOffset,
-      annotations: annotations,
-    };
-    window.electronAPI?.writeJsonFile(annotationsPath, data);
+      annotations,
+    });
   }, [annotations, videoOffset, csvPath]);
 
-  // Sauvegarde automatique des annotations et de l'offset pour CSV 2
+  // Sauvegarde automatique pour le second CSV (annotations, offset vidéo et offset entre CSV)
   useEffect(() => {
     if (!csvPath2) return;
-    const annotationsPath = csvPath2.replace(/\.csv$/i, ".json");
-    const data = {
+    writeSyncEntry(csvPath2, {
       offset: videoOffset2,
       annotations: annotations2,
-    };
-    window.electronAPI?.writeJsonFile(annotationsPath, data);
-  }, [annotations2, videoOffset2, csvPath2]);
+      csv2Offset,
+    });
+  }, [annotations2, videoOffset2, csvPath2, csv2Offset]);
 
   const loadCsv = async () => {
     setError("");
@@ -259,24 +629,23 @@ function App() {
     setCsvPath(filePath);
     setSeries(parsed);
     setCurrentTime(0);
+    clearPhaseDraft();
+    setPhaseType(DEFAULT_PHASE);
     if (videoRef.current) {
       videoRef.current.currentTime = 0;
     }
 
     // Charger les annotations et l'offset associés
-    const annotationsPath = filePath.replace(/\.csv$/i, ".json");
-    const savedData = await window.electronAPI?.readJsonFile(annotationsPath);
-    if (savedData) {
-      // Nouveau format avec offset
-      if (savedData.annotations && Array.isArray(savedData.annotations)) {
-        setAnnotations(savedData.annotations);
-        setVideoOffset(savedData.offset || 0);
-      }
+    const savedData = await readSyncEntry(filePath);
+    if (savedData?.annotations && Array.isArray(savedData.annotations)) {
+      setAnnotations(normalizePhases(savedData.annotations));
+      setVideoOffset(
+        typeof savedData.offset === "number" ? savedData.offset : 0,
+      );
+    } else if (Array.isArray(savedData)) {
       // Ancien format (compatibilité)
-      else if (Array.isArray(savedData)) {
-        setAnnotations(savedData);
-        setVideoOffset(0);
-      }
+      setAnnotations(normalizePhases(savedData));
+      setVideoOffset(0);
     } else {
       setAnnotations([]);
       setVideoOffset(0);
@@ -296,23 +665,100 @@ function App() {
     setCsvPath2(filePath);
     setSeries2(parsed);
 
-    // Charger les annotations et l'offset associés
-    const annotationsPath = filePath.replace(/\.csv$/i, ".json");
-    const savedData = await window.electronAPI?.readJsonFile(annotationsPath);
-    if (savedData) {
-      // Nouveau format avec offset
-      if (savedData.annotations && Array.isArray(savedData.annotations)) {
-        setAnnotations2(savedData.annotations);
-        setVideoOffset2(savedData.offset || 0);
-      }
+    // Charger les annotations et les offsets associés
+    const savedData = await readSyncEntry(filePath);
+    if (savedData?.annotations && Array.isArray(savedData.annotations)) {
+      setAnnotations2(normalizePhases(savedData.annotations));
+      setVideoOffset2(
+        typeof savedData.offset === "number" ? savedData.offset : 0,
+      );
+      setCsv2Offset(
+        typeof savedData.csv2Offset === "number" ? savedData.csv2Offset : 0,
+      );
+    } else if (Array.isArray(savedData)) {
       // Ancien format (compatibilité)
-      else if (Array.isArray(savedData)) {
-        setAnnotations2(savedData);
-        setVideoOffset2(0);
-      }
+      setAnnotations2(normalizePhases(savedData));
+      setVideoOffset2(0);
+      setCsv2Offset(0);
     } else {
       setAnnotations2([]);
       setVideoOffset2(0);
+      setCsv2Offset(0);
+    }
+  };
+
+  const loadDatFolder = async () => {
+    setError("");
+    const folderPath = await window.electronAPI?.openFolder();
+    if (!folderPath) return;
+    
+    // Lire device_config.json pour obtenir la sensibilité et le sample rate
+    const configPath = `${folderPath}/device_config.json`;
+    const configText = await window.electronAPI.readFile(configPath);
+    
+    if (!configText) {
+      setError("Impossible de lire device_config.json dans le dossier.");
+      return;
+    }
+    
+    const config = JSON.parse(configText);
+    const devices = config.devices || [];
+    
+    // Table ODR (index -> Hz)
+    const odrTable = [7.5, 15, 30, 60, 120, 240, 480, 960, 1920, 3840, 7680];
+    
+    // Trouver les composants acc et gyro
+    let accSensitivity = 0.000488; // Valeur par défaut
+    let gyroSensitivity = 0.14; // Valeur par défaut
+    let odrHz = 7680; // Valeur par défaut
+    
+    for (const device of devices) {
+      const components = device.components || [];
+      for (const comp of components) {
+        if (comp.lsm6dsv16x_acc) {
+          accSensitivity = comp.lsm6dsv16x_acc.sensitivity || accSensitivity;
+          const odrIndex = comp.lsm6dsv16x_acc.odr;
+          if (odrIndex !== undefined && odrTable[odrIndex]) {
+            odrHz = odrTable[odrIndex];
+          }
+        }
+        if (comp.lsm6dsv16x_gyro) {
+          gyroSensitivity = comp.lsm6dsv16x_gyro.sensitivity || gyroSensitivity;
+        }
+      }
+    }
+    
+    console.log(`ODR: ${odrHz} Hz, Acc sensitivity: ${accSensitivity}, Gyro sensitivity: ${gyroSensitivity}`);
+    
+    const parsed = await parseDatFiles(folderPath, accSensitivity, gyroSensitivity, odrHz);
+    
+    if (!parsed) {
+      setError("Impossible de parser les fichiers .dat. Vérifie le format.");
+      return;
+    }
+    
+    setCsvPath(folderPath);
+    setSeries(parsed);
+    setCurrentTime(0);
+    clearPhaseDraft();
+    setPhaseType(DEFAULT_PHASE);
+    if (videoRef.current) {
+      videoRef.current.currentTime = 0;
+    }
+
+    // Charger les annotations et l'offset associés
+    const savedData = await readSyncEntry(folderPath);
+    if (savedData?.annotations && Array.isArray(savedData.annotations)) {
+      setAnnotations(normalizePhases(savedData.annotations));
+      setVideoOffset(
+        typeof savedData.offset === "number" ? savedData.offset : 0,
+      );
+    } else if (Array.isArray(savedData)) {
+      setAnnotations(normalizePhases(savedData));
+      setVideoOffset(0);
+    } else {
+      setAnnotations([]);
+      setVideoOffset(0);
     }
   };
 
@@ -339,17 +785,6 @@ function App() {
     if (videoRef.current) {
       videoRef.current.load();
     }
-  };
-
-  const addAnnotation = () => {
-    if (!note.trim()) return;
-    const entry = {
-      id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-      time: currentTime,
-      text: note.trim(),
-    };
-    setAnnotations((prev) => [entry, ...prev]);
-    setNote("");
   };
 
   const accPlotData = useMemo(() => {
@@ -530,12 +965,13 @@ function App() {
   // Données alignées pour la comparaison (optimisé)
   const alignedData = useMemo(() => {
     if (!series || !series2) return null;
-    
+
     // Interpolation linéaire rapide
     const interpolate = (targetTime, times, values) => {
       if (targetTime <= times[0]) return values[0];
-      if (targetTime >= times[times.length - 1]) return values[values.length - 1];
-      
+      if (targetTime >= times[times.length - 1])
+        return values[values.length - 1];
+
       // Recherche binaire pour trouver l'index
       let left = 0;
       let right = times.length - 1;
@@ -547,7 +983,7 @@ function App() {
           right = mid;
         }
       }
-      
+
       // Interpolation linéaire
       const t0 = times[left];
       const t1 = times[right];
@@ -560,29 +996,30 @@ function App() {
     const mag1 = [];
     const mag2Aligned = [];
     const timesAligned = [];
-    
+
     // Sous-échantillonner pour la corrélation (max 2000 points)
     const step = Math.max(1, Math.floor(series.times.length / 2000));
-    
+
     for (let i = 0; i < series.times.length; i += step) {
       const t1 = series.times[i];
       const m1 = series.magnitude[i];
-      const m2 = interpolate(t1, series2.times, series2.magnitude);
-      
+      // Appliquer l'offset CSV2 lors de l'interpolation
+      const m2 = interpolate(t1 - csv2Offset, series2.times, series2.magnitude);
+
       mag1.push(m1);
       mag2Aligned.push(m2);
       timesAligned.push(t1);
     }
-    
+
     return { mag1, mag2Aligned, timesAligned };
-  }, [series, series2]);
+  }, [series, series2, csv2Offset]);
 
   // Données de différence (optimisé)
   const differenceData = useMemo(() => {
     if (!alignedData || !series) return [];
-    
-    return alignedData.timesAligned.map((t, i) => 
-      alignedData.mag1[i] - alignedData.mag2Aligned[i]
+
+    return alignedData.timesAligned.map(
+      (t, i) => alignedData.mag1[i] - alignedData.mag2Aligned[i],
     );
   }, [alignedData, series]);
 
@@ -598,6 +1035,56 @@ function App() {
       line: { color: "#ff4d4f", width: 1.5, dash: "dot" },
     };
   }, [currentTime]);
+
+  const intervalPhases = useMemo(() => {
+    return annotations.filter(
+      (phase) =>
+        typeof phase.start === "number" &&
+        typeof phase.end === "number" &&
+        phase.end > phase.start,
+    );
+  }, [annotations]);
+
+  const phaseShapes = useMemo(() => {
+    return intervalPhases.map((phase) => ({
+      type: "rect",
+      xref: "x",
+      x0: new Date(phase.start * 1000),
+      x1: new Date(phase.end * 1000),
+      yref: "paper",
+      y0: 0,
+      y1: 1,
+      fillcolor: getPhaseColor(phase.phaseType),
+      opacity: 0.28,
+      line: { width: 0 },
+      layer: "below",
+    }));
+  }, [intervalPhases]);
+
+  const phaseLayoutAnnotations = useMemo(() => {
+    return intervalPhases.map((phase) => ({
+      x: new Date(((phase.start + phase.end) / 2) * 1000),
+      y: 1.02,
+      xref: "x",
+      yref: "paper",
+      text: getPhaseLabel(phase.phaseType),
+      showarrow: false,
+      font: { color: "#cdd6e5", size: 11 },
+      align: "center",
+      bgcolor: "rgba(0,0,0,0)",
+    }));
+  }, [intervalPhases]);
+
+  const shapesWithMarker = useMemo(() => {
+    return [...phaseShapes, markerShape];
+  }, [phaseShapes, markerShape]);
+
+  const pendingDuration = useMemo(() => {
+    if (pendingStart === null || pendingEnd === null) return 0;
+    return Math.abs(pendingEnd - pendingStart);
+  }, [pendingStart, pendingEnd]);
+
+  const isEditingPhase = Boolean(editingPhaseId);
 
   const plotLayoutBase = useMemo(() => {
     return {
@@ -642,13 +1129,21 @@ function App() {
   return (
     <div className="app">
       <header className="app-header">
-        <div>
+        <div className="brand-block">
+          <img
+            src={freejumpLogo}
+            alt="Freejump"
+            className="brand-logo"
+            draggable={false}
+          />
+          <div>
           <p className="eyebrow">Freejump Motion Lab</p>
           <h1>Analyse synchronisée</h1>
           <p className="subtitle">
             Vidéo + IMU synchronisées, clic direct pour explorer les moments
             clés.
           </p>
+          </div>
         </div>
         <div className="stat-grid">
           <div className="stat">
@@ -684,8 +1179,15 @@ function App() {
               </button>
               <button
                 className="primary"
+                onClick={loadDatFolder}
+                style={{ width: "100%", backgroundColor: "#8c7bff", borderColor: "#8c7bff" }}
+              >
+                Charger Dossier .DAT
+              </button>
+              <button
+                className="primary"
                 onClick={loadCsv2}
-                style={{ width: "100%" }}
+                style={{ width: "100%", backgroundColor: "#2bbf6a", borderColor: "#2bbf6a" }}
               >
                 Charger CSV 2
               </button>
@@ -777,32 +1279,228 @@ function App() {
             </button>
           </div>
 
-          <div className="panel-section">
-            <h2>Annotations</h2>
-            <div className="annotation-form">
-              <textarea
-                value={note}
-                placeholder="Décris ce que tu observes..."
-                onChange={(event) => setNote(event.target.value)}
-              />
-              <button className="primary" onClick={addAnnotation}>
-                Ajouter à {formatTime(currentTime)}
+          {series2 && (
+            <div className="panel-section">
+              <h2>Synchronisation CSV 2</h2>
+              <p
+                style={{
+                  fontSize: "13px",
+                  color: "#8b95a7",
+                  marginBottom: "12px",
+                }}
+              >
+                Ajuste le décalage temporel du CSV 2 par rapport au CSV 1 pour aligner les signaux.
+              </p>
+              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                <button
+                  className="ghost"
+                  onClick={() => setCsv2Offset((prev) => prev - 0.1)}
+                  style={{ padding: "6px 12px" }}
+                >
+                  − 0.1s
+                </button>
+                <button
+                  className="ghost"
+                  onClick={() => setCsv2Offset((prev) => prev - 1)}
+                  style={{ padding: "6px 12px" }}
+                >
+                  − 1s
+                </button>
+                <div
+                  style={{
+                    flex: 1,
+                    textAlign: "center",
+                    fontWeight: "bold",
+                    fontSize: "15px",
+                    color: csv2Offset === 0 ? "#8b95a7" : "#2bbf6a",
+                  }}
+                >
+                  {csv2Offset >= 0 ? "+" : ""}
+                  {csv2Offset.toFixed(1)}s
+                </div>
+                <button
+                  className="ghost"
+                  onClick={() => setCsv2Offset((prev) => prev + 1)}
+                  style={{ padding: "6px 12px" }}
+                >
+                  + 1s
+                </button>
+                <button
+                  className="ghost"
+                  onClick={() => setCsv2Offset((prev) => prev + 0.1)}
+                  style={{ padding: "6px 12px" }}
+                >
+                  + 0.1s
+                </button>
+              </div>
+              <button
+                className="ghost"
+                onClick={() => setCsv2Offset(0)}
+                style={{ width: "100%", marginTop: "8px", fontSize: "12px" }}
+              >
+                Réinitialiser
               </button>
+            </div>
+          )}
+
+          <div className="panel-section">
+            <h2>Phases</h2>
+            {isEditingPhase && (
+              <div className="editing-banner">
+                Modification de la phase sélectionnée
+              </div>
+            )}
+            <div className="annotation-form">
+              <label className="form-label" htmlFor="phase-type">
+                Type de phase
+              </label>
+              <select
+                id="phase-type"
+                value={phaseType}
+                onChange={(event) => setPhaseType(event.target.value)}
+              >
+                {PHASE_PRESETS.map((preset) => (
+                  <option key={preset.value} value={preset.value}>
+                    {preset.label}
+                  </option>
+                ))}
+              </select>
+
+              <label className="form-label" htmlFor="phase-note">
+                Notes (optionnel)
+              </label>
+              <textarea
+                id="phase-note"
+                value={phaseNote}
+                placeholder="Ajoute un commentaire sur la posture, l'impulsion, etc."
+                onChange={(event) => setPhaseNote(event.target.value)}
+              />
+
+              <div className="phase-time-grid">
+                <div className="phase-time-block">
+                  <span className="muted">Début</span>
+                  <strong>
+                    {pendingStart === null ? "--:--" : formatTime(pendingStart)}
+                  </strong>
+                  <button
+                    className="ghost"
+                    onClick={markPhaseStart}
+                    disabled={!series}
+                  >
+                    Marquer ({formatTime(currentTime)})
+                  </button>
+                </div>
+                <div className="phase-time-block">
+                  <span className="muted">Fin</span>
+                  <strong>
+                    {pendingEnd === null ? "--:--" : formatTime(pendingEnd)}
+                  </strong>
+                  <button
+                    className="ghost"
+                    onClick={markPhaseEnd}
+                    disabled={!series}
+                  >
+                    Marquer ({formatTime(currentTime)})
+                  </button>
+                </div>
+              </div>
+
+              <div className="phase-form-footer">
+                <div className="phase-duration">
+                  Durée :
+                  <span>
+                    {pendingDuration > 0 ? `${pendingDuration.toFixed(2)}s` : "—"}
+                  </span>
+                </div>
+                <div className="phase-actions">
+                  <button className="ghost" onClick={clearPhaseDraft}>
+                    {isEditingPhase ? "Annuler" : "Effacer"}
+                  </button>
+                  {isEditingPhase && (
+                    <button
+                      className="danger"
+                      onClick={deleteCurrentPhase}
+                    >
+                      Supprimer
+                    </button>
+                  )}
+                  <button
+                    className="primary"
+                    onClick={savePhaseAnnotation}
+                    disabled={!series}
+                  >
+                    {isEditingPhase ? "Mettre à jour" : "Ajouter la phase"}
+                  </button>
+                </div>
+              </div>
+              {annotationError && (
+                <p className="form-error">{annotationError}</p>
+              )}
             </div>
             <div className="annotation-list">
               {annotations.length === 0 && (
-                <p className="muted">Aucune annotation pour l'instant.</p>
+                <p className="muted">Aucune phase enregistrée pour l'instant.</p>
               )}
-              {annotations.map((entry) => (
-                <button
-                  key={entry.id}
-                  className="annotation-item"
-                  onClick={() => seekTo(entry.time)}
-                >
-                  <span>{formatTime(entry.time)}</span>
-                  <strong>{entry.text}</strong>
-                </button>
-              ))}
+              {annotations.map((entry) => {
+                const duration = Math.max(
+                  0,
+                  (entry.end ?? 0) - (entry.start ?? 0),
+                );
+                const isActive = editingPhaseId === entry.id;
+                return (
+                  <div
+                    key={entry.id}
+                    role="button"
+                    tabIndex={0}
+                    className={`annotation-item${isActive ? " is-editing" : ""}`}
+                    onClick={() => beginEditingPhase(entry)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        beginEditingPhase(entry);
+                      }
+                    }}
+                  >
+                    <div className="annotation-item-header">
+                      <span
+                        className="phase-chip"
+                        style={{ backgroundColor: getPhaseColor(entry.phaseType) }}
+                      >
+                        {getPhaseLabel(entry.phaseType)}
+                      </span>
+                      <span className="annotation-range">
+                        {formatTime(entry.start)} → {formatTime(entry.end)}
+                      </span>
+                    </div>
+                    <div className="annotation-meta">
+                      <span>{duration.toFixed(2)}s</span>
+                      <span
+                        className="annotation-link"
+                        role="button"
+                        tabIndex={0}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (typeof entry.start === "number") {
+                            seekTo(entry.start);
+                          }
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            if (typeof entry.start === "number") {
+                              seekTo(entry.start);
+                            }
+                          }
+                        }}
+                      >
+                        Aller au début
+                      </span>
+                    </div>
+                    {entry.note && <p>{entry.note}</p>}
+                  </div>
+                );
+              })}
             </div>
           </div>
         </aside>
@@ -858,7 +1556,8 @@ function App() {
                   layout={{
                     ...plotLayoutBase,
                     title: { text: "", font: { color: "#e8edf8", size: 14 } },
-                    shapes: [markerShape],
+                    shapes: shapesWithMarker,
+                    annotations: phaseLayoutAnnotations,
                     margin: { l: 50, r: 20, t: 10, b: 40 },
                   }}
                   config={{ displaylogo: false, responsive: true }}
@@ -932,7 +1631,8 @@ function App() {
                   layout={{
                     ...plotLayoutBase,
                     title: { text: "", font: { color: "#e8edf8", size: 16 } },
-                    shapes: [markerShape],
+                    shapes: shapesWithMarker,
+                    annotations: phaseLayoutAnnotations,
                     margin: { l: 50, r: 20, t: 10, b: 40 },
                   }}
                   config={{ displaylogo: false, responsive: true }}
@@ -960,7 +1660,10 @@ function App() {
                     <Plot
                       data={[
                         {
-                          x: alignedData?.timesAligned.map(t => new Date(t * 1000)) || [],
+                          x:
+                            alignedData?.timesAligned.map(
+                              (t) => new Date(t * 1000),
+                            ) || [],
                           y: differenceData,
                           name: "Différence",
                           mode: "lines",
@@ -1020,11 +1723,17 @@ function App() {
                         {
                           x: [
                             0,
-                            Math.max(...(alignedData?.mag1 || [0]), ...(alignedData?.mag2Aligned || [0])),
+                            Math.max(
+                              ...(alignedData?.mag1 || [0]),
+                              ...(alignedData?.mag2Aligned || [0]),
+                            ),
                           ],
                           y: [
                             0,
-                            Math.max(...(alignedData?.mag1 || [0]), ...(alignedData?.mag2Aligned || [0])),
+                            Math.max(
+                              ...(alignedData?.mag1 || [0]),
+                              ...(alignedData?.mag2Aligned || [0]),
+                            ),
                           ],
                           mode: "lines",
                           line: {
@@ -1176,7 +1885,8 @@ function App() {
                           text: "",
                           font: { color: "#e8edf8", size: 16 },
                         },
-                        shapes: [markerShape],
+                        shapes: shapesWithMarker,
+                        annotations: phaseLayoutAnnotations,
                         margin: { l: 50, r: 20, t: 10, b: 40 },
                       }}
                       config={{ displaylogo: false, responsive: true }}
@@ -1289,7 +1999,8 @@ function App() {
                           text: "",
                           font: { color: "#e8edf8", size: 16 },
                         },
-                        shapes: [markerShape],
+                        shapes: shapesWithMarker,
+                        annotations: phaseLayoutAnnotations,
                         margin: { l: 50, r: 20, t: 10, b: 40 },
                       }}
                       config={{ displaylogo: false, responsive: true }}
@@ -1391,7 +2102,8 @@ function App() {
                           text: "",
                           font: { color: "#e8edf8", size: 16 },
                         },
-                        shapes: [markerShape],
+                        shapes: shapesWithMarker,
+                        annotations: phaseLayoutAnnotations,
                         margin: { l: 50, r: 20, t: 10, b: 40 },
                       }}
                       config={{ displaylogo: false, responsive: true }}
@@ -1482,7 +2194,8 @@ function App() {
                           text: "",
                           font: { color: "#e8edf8", size: 16 },
                         },
-                        shapes: [markerShape],
+                        shapes: shapesWithMarker,
+                        annotations: phaseLayoutAnnotations,
                         margin: { l: 50, r: 20, t: 10, b: 40 },
                       }}
                       config={{ displaylogo: false, responsive: true }}
@@ -1595,7 +2308,8 @@ function App() {
                       text: "Accélérations",
                       font: { color: "#e8edf8", size: 16 },
                     },
-                    shapes: [markerShape],
+                    shapes: shapesWithMarker,
+                    annotations: phaseLayoutAnnotations,
                   }}
                   config={{ displaylogo: false, responsive: true }}
                   onClick={onPlotClick}
@@ -1681,7 +2395,8 @@ function App() {
                       text: "Gyroscopes",
                       font: { color: "#e8edf8", size: 16 },
                     },
-                    shapes: [markerShape],
+                    shapes: shapesWithMarker,
+                    annotations: phaseLayoutAnnotations,
                   }}
                   config={{ displaylogo: false, responsive: true }}
                   onClick={onPlotClick}

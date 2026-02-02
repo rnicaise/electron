@@ -14,6 +14,22 @@
   flex-wrap: wrap;
 }
 
+.brand-block {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.brand-logo {
+  width: 50px;
+  height: auto;
+  flex-shrink: 0;
+  filter:
+    brightness(0)
+    invert(1)
+    drop-shadow(0 6px 18px rgba(0, 0, 0, 0.35));
+}
+
 .eyebrow {
   margin: 0 0 8px;
   text-transform: uppercase;
@@ -133,6 +149,87 @@ h1 {
   font-family: inherit;
 }
 
+.annotation-form select {
+  padding: 10px 12px;
+  border-radius: 0;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(10, 14, 22, 0.6);
+  color: var(--ink);
+  font-family: inherit;
+}
+
+.form-label {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  color: var(--muted);
+  margin-top: 6px;
+}
+
+.phase-time-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.phase-time-block {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(8, 11, 18, 0.7);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.phase-time-block strong {
+  font-size: 1rem;
+  color: var(--ink-strong);
+}
+
+.phase-form-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.phase-duration {
+  font-size: 0.8rem;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.phase-duration span {
+  font-weight: 600;
+  color: var(--ink-strong);
+}
+
+.phase-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.phase-actions button {
+  flex: 1 1 calc(50% - 4px);
+  min-width: 0;
+}
+
+.phase-actions button.primary {
+  flex-basis: 100%;
+}
+
+.form-error {
+  margin: 8px 0 0;
+  color: #ff8b8b;
+  font-size: 0.8rem;
+}
+
 .annotation-list {
   display: grid;
   gap: 10px;
@@ -141,25 +238,93 @@ h1 {
 
 .annotation-item {
   display: grid;
-  gap: 6px;
+  gap: 8px;
   text-align: left;
   border: 1px solid rgba(255, 255, 255, 0.08);
   background: rgba(10, 14, 22, 0.7);
   color: var(--ink);
   padding: 10px 12px;
   border-radius: 0;
+  cursor: pointer;
+  outline: none;
 }
 
-.annotation-item span {
-  font-size: 0.75rem;
-  letter-spacing: 0.12em;
+.annotation-item:focus-visible {
+  outline: 2px solid rgba(47, 140, 255, 0.6);
+  outline-offset: 2px;
+}
+
+.annotation-item.is-editing {
+  border-color: rgba(47, 140, 255, 0.65);
+  box-shadow: 0 0 0 1px rgba(47, 140, 255, 0.25);
+}
+
+.annotation-item p {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--ink);
+}
+
+.annotation-item-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.phase-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  font-size: 0.7rem;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: var(--accent-soft);
+  font-weight: 600;
+  color: #05070c;
 }
 
-.annotation-item strong {
-  font-size: 0.92rem;
+.annotation-range {
+  font-size: 0.85rem;
+  color: var(--ink-strong);
+  font-family: "SFMono-Regular", "Menlo", "Monaco", "Courier New", monospace;
+}
+
+.annotation-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.annotation-link {
+  color: #2f8cff;
   font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.annotation-link:hover {
+  color: #66a8ff;
+}
+
+.annotation-link:focus-visible {
+  outline: 2px solid rgba(47, 140, 255, 0.6);
+  outline-offset: 2px;
+}
+
+.editing-banner {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid rgba(47, 140, 255, 0.35);
+  background: rgba(47, 140, 255, 0.12);
+  color: #bcd8ff;
+  font-size: 0.78rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
 }
 
 .muted {
@@ -239,6 +404,14 @@ button:hover {
   box-shadow: 0 10px 20px rgba(0, 0, 0, 0.25);
 }
 
+button:disabled,
+button:disabled:hover {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
 button.primary {
   background: linear-gradient(135deg, #2f8cff, #7b5dff);
   color: #fff;
@@ -247,6 +420,17 @@ button.primary {
 button.ghost {
   background: rgba(255, 255, 255, 0.08);
   color: var(--ink);
+}
+
+button.danger {
+  background: rgba(255, 71, 87, 0.14);
+  color: #ff8895;
+  border: 1px solid rgba(255, 71, 87, 0.4);
+}
+
+button.danger:hover {
+  background: rgba(255, 71, 87, 0.22);
+  color: #ffc7cd;
 }
 
 @media (max-width: 1120px) {
@@ -270,5 +454,9 @@ button.ghost {
 
   .app {
     padding: 20px;
+  }
+
+  .phase-time-grid {
+    grid-template-columns: 1fr;
   }
 }
