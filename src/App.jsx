@@ -683,6 +683,11 @@ const normalizePhaseEntry = (entry) => {
         : typeof entry.text === "string"
           ? entry.text
           : "",
+    // Préserver les infos d'extraction
+    extracted: entry.extracted === true,
+    extractedAt: entry.extractedAt || null,
+    extractedCsvPath: entry.extractedCsvPath || null,
+    extractedVideoPath: entry.extractedVideoPath || null,
   };
 };
 
@@ -895,6 +900,7 @@ function App() {
   const [csvPath, setCsvPath] = useState("");
   const [csvPath2, setCsvPath2] = useState("");
   const [videoPath, setVideoPath] = useState("");
+  const [videoFilePath, setVideoFilePath] = useState(""); // Chemin réel du fichier vidéo
   const [series, setSeries] = useState(null);
   const [series2, setSeries2] = useState(null);
   const [currentTime, setCurrentTime] = useState(0);
@@ -943,6 +949,27 @@ function App() {
   const [bandpassEnabled, setBandpassEnabled] = useState(false);
   const [bandpassFreqMin, setBandpassFreqMin] = useState(0.5);
   const [bandpassFreqMax, setBandpassFreqMax] = useState(20);
+
+  // Liste des fichiers déjà extraits
+  const [extractedFiles, setExtractedFiles] = useState([]);
+
+  // Charger la liste des fichiers extraits quand csvPath change
+  useEffect(() => {
+    const loadExtractedFiles = async () => {
+      if (!csvPath || !window.electronAPI?.listExtractedFiles) {
+        setExtractedFiles([]);
+        return;
+      }
+      try {
+        const files = await window.electronAPI.listExtractedFiles(csvPath);
+        setExtractedFiles(files);
+      } catch (error) {
+        console.error("Erreur chargement fichiers extraits:", error);
+        setExtractedFiles([]);
+      }
+    };
+    loadExtractedFiles();
+  }, [csvPath]);
 
   const timesDate = useMemo(() => {
     if (!series) return [];
@@ -1023,6 +1050,142 @@ function App() {
       prev.filter((phase) => phase.id !== editingPhaseId),
     );
     clearPhaseDraft();
+  };
+
+  // Vérifier si l'extraction est possible (CSV selle + CSV cavalier + vidéo)
+  const canExtract = !!(series && series2 && csvPath && csvPath2 && videoFilePath);
+
+  const extractPhase = async (phase) => {
+    if (!canExtract) {
+      alert("Pour extraire une phase, vous devez charger :\n• CSV selle\n• CSV cavalier\n• Vidéo");
+      return;
+    }
+
+    try {
+      // Extraire les données du CSV selle
+      const startIdxSaddle = series.times.findIndex(t => t >= phase.start);
+      const endIdxSaddle = series.times.findIndex(t => t >= phase.end);
+      
+      if (startIdxSaddle === -1 || endIdxSaddle === -1) {
+        alert("Impossible de trouver les données selle pour cette phase.");
+        return;
+      }
+
+      const headersSaddle = ["time", "accX", "accY", "accZ"];
+      if (series.gyroX) headersSaddle.push("gyroX", "gyroY", "gyroZ");
+
+      const rowsSaddle = [headersSaddle.join(",")];
+      for (let i = startIdxSaddle; i <= endIdxSaddle; i++) {
+        const row = [
+          series.times[i],
+          series.accX?.[i] ?? "",
+          series.accY?.[i] ?? "",
+          series.accZ?.[i] ?? "",
+        ];
+        if (series.gyroX) {
+          row.push(
+            series.gyroX?.[i] ?? "",
+            series.gyroY?.[i] ?? "",
+            series.gyroZ?.[i] ?? ""
+          );
+        }
+        rowsSaddle.push(row.join(","));
+      }
+      const csvDataSaddle = rowsSaddle.join("\n");
+
+      // Extraire les données du CSV cavalier (avec offset)
+      const phase2Start = phase.start - csv2Offset;
+      const phase2End = phase.end - csv2Offset;
+      const startIdxRider = series2.times.findIndex(t => t >= phase2Start);
+      const endIdxRider = series2.times.findIndex(t => t >= phase2End);
+      
+      if (startIdxRider === -1 || endIdxRider === -1) {
+        alert("Impossible de trouver les données cavalier pour cette phase.");
+        return;
+      }
+
+      const headersRider = ["time", "accX", "accY", "accZ"];
+      if (series2.gyroX) headersRider.push("gyroX", "gyroY", "gyroZ");
+
+      const rowsRider = [headersRider.join(",")];
+      for (let i = startIdxRider; i <= endIdxRider; i++) {
+        const row = [
+          series2.times[i],
+          series2.accX?.[i] ?? "",
+          series2.accY?.[i] ?? "",
+          series2.accZ?.[i] ?? "",
+        ];
+        if (series2.gyroX) {
+          row.push(
+            series2.gyroX?.[i] ?? "",
+            series2.gyroY?.[i] ?? "",
+            series2.gyroZ?.[i] ?? ""
+          );
+        }
+        rowsRider.push(row.join(","));
+      }
+      const csvDataRider = rowsRider.join("\n");
+
+      // Appeler l'API Electron pour extraire
+      // Les temps de la phase sont en temps CSV, on doit les convertir en temps vidéo
+      const videoStartTime = Math.max(0, phase.start - videoOffset);
+      const videoEndTime = Math.max(0, phase.end - videoOffset);
+      
+      const result = await window.electronAPI.extractPhase({
+        csvPath,
+        csvPath2,
+        videoPath: videoFilePath,
+        phase: {
+          start: phase.start, // Garder les temps CSV pour l'identification
+          end: phase.end,
+          videoStart: videoStartTime,
+          videoEnd: videoEndTime,
+          phaseType: phase.phaseType,
+        },
+        csvDataSaddle,
+        csvDataRider,
+      });
+
+      if (result.success) {
+        // Marquer la phase comme extraite
+        setAnnotations((prev) =>
+          prev.map((p) =>
+            p.id === phase.id
+              ? { 
+                  ...p, 
+                  extracted: true, 
+                  extractedAt: new Date().toISOString(),
+                  extractedCsvSaddlePath: result.csvSaddlePath,
+                  extractedCsvRiderPath: result.csvRiderPath,
+                  extractedVideoPath: result.videoPath || null,
+                }
+              : p
+          )
+        );
+
+        // Rafraîchir la liste des fichiers extraits
+        if (window.electronAPI?.listExtractedFiles) {
+          const files = await window.electronAPI.listExtractedFiles(csvPath);
+          setExtractedFiles(files);
+        }
+
+        let message = `Phase extraite avec succès !\n\nCSV selle: ${result.csvSaddlePath}\nCSV cavalier: ${result.csvRiderPath}`;
+        
+        if (result.videoPath) {
+          message += `\nVidéo: ${result.videoPath}`;
+        } else if (result.videoError) {
+          message += `\n\n⚠️ La vidéo n'a pas pu être extraite: ${result.videoError}`;
+          message += `\n\nPour extraire la vidéo, installez ffmpeg:\nbrew install ffmpeg`;
+        }
+        
+        alert(message);
+      } else {
+        alert(`Erreur lors de l'extraction: ${result.error}`);
+      }
+    } catch (error) {
+      console.error("Erreur extraction:", error);
+      alert(`Erreur: ${error.message}`);
+    }
   };
 
   const savePhaseAnnotation = () => {
@@ -1145,7 +1308,7 @@ function App() {
     const text = await window.electronAPI.readFile(filePath);
     const parsed = parseCsv(text);
     if (!parsed) {
-      setError("Impossible de parser le CSV 2. Vérifie le format.");
+      setError("Impossible de parser le CSV cavalier. Vérifie le format.");
       return;
     }
     setCsvPath2(filePath);
@@ -1267,6 +1430,7 @@ function App() {
       return;
     }
     setVideoPath(mediaUrl);
+    setVideoFilePath(filePath); // Stocker le chemin réel
     setCurrentTime(0);
     if (videoRef.current) {
       videoRef.current.load();
@@ -1883,28 +2047,21 @@ function App() {
               <button
                 className="primary"
                 onClick={loadCsv}
-                style={{ width: "100%" }}
+                style={{ width: "100%", background: "#8699ba", borderColor: "#8699ba" }}
               >
-                Charger CSV 1
-              </button>
-              <button
-                className="primary"
-                onClick={loadDatFolder}
-                style={{ width: "100%", backgroundColor: "#8c7bff", borderColor: "#8c7bff" }}
-              >
-                Charger Dossier .DAT
+                Charger CSV selle
               </button>
               <button
                 className="primary"
                 onClick={loadCsv2}
-                style={{ width: "100%", backgroundColor: "#2bbf6a", borderColor: "#2bbf6a" }}
+                style={{ width: "100%", background: "#8699ba", borderColor: "#8699ba" }}
               >
-                Charger CSV 2
+                Charger CSV cavalier
               </button>
               <button
-                className="ghost"
+                className="primary"
                 onClick={loadVideo}
-                style={{ width: "100%" }}
+                style={{ width: "100%", background: "#bab386", borderColor: "#bab386" }}
               >
                 Charger une vidéo
               </button>
@@ -1919,8 +2076,8 @@ function App() {
                 gap: "4px",
               }}
             >
-              {csvPath && <div>CSV 1: {csvPath.split("/").pop()}</div>}
-              {csvPath2 && <div>CSV 2: {csvPath2.split("/").pop()}</div>}
+              {csvPath && <div>🐴 Selle: {csvPath.split("/").pop()}</div>}
+              {csvPath2 && <div>🧑 Cavalier: {csvPath2.split("/").pop()}</div>}
               {videoPath && <div>{videoPath.split("/").pop()}</div>}
             </div>
             {error && <div className="error">{error}</div>}
@@ -1991,7 +2148,7 @@ function App() {
 
           {series2 && (
             <div className="panel-section">
-              <h2>Synchronisation CSV 2</h2>
+              <h2>Synchronisation Cavalier</h2>
               <p
                 style={{
                   fontSize: "13px",
@@ -1999,7 +2156,7 @@ function App() {
                   marginBottom: "12px",
                 }}
               >
-                Ajuste le décalage temporel du CSV 2 par rapport au CSV 1 pour aligner les signaux.
+                Ajuste le décalage temporel du CSV cavalier par rapport au CSV selle pour aligner les signaux.
               </p>
               <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                 <button
@@ -2241,12 +2398,20 @@ function App() {
                   (entry.end ?? 0) - (entry.start ?? 0),
                 );
                 const isActive = editingPhaseId === entry.id;
+                // Vérifier si cette phase a un fichier extrait correspondant (même type ET mêmes temps)
+                const matchingExtraction = extractedFiles.find(
+                  (f) => 
+                    f.phaseType === entry.phaseType &&
+                    Math.abs(f.startTime - entry.start) < 0.1 &&
+                    Math.abs(f.endTime - entry.end) < 0.1
+                );
+                const isExtracted = entry.extracted === true || !!matchingExtraction;
                 return (
                   <div
                     key={entry.id}
                     role="button"
                     tabIndex={0}
-                    className={`annotation-item${isActive ? " is-editing" : ""}`}
+                    className={`annotation-item${isActive ? " is-editing" : ""}${isExtracted ? " is-extracted" : ""}`}
                     onClick={() => beginEditingPhase(entry)}
                     onKeyDown={(event) => {
                       if (event.key === "Enter" || event.key === " ") {
@@ -2262,6 +2427,9 @@ function App() {
                       >
                         {getPhaseLabel(entry.phaseType)}
                       </span>
+                      {isExtracted && (
+                        <span className="extracted-badge" title="Déjà extraite">✓</span>
+                      )}
                       <span className="annotation-range">
                         {formatTime(entry.start)} → {formatTime(entry.end)}
                       </span>
@@ -2289,6 +2457,45 @@ function App() {
                         }}
                       >
                         Aller au début
+                      </span>
+                      <span
+                        className={`annotation-link${isExtracted ? " extracted" : ""}${!canExtract ? " disabled" : ""}`}
+                        role="button"
+                        tabIndex={0}
+                        title={!canExtract ? "Chargez CSV selle, CSV cavalier et vidéo pour extraire" : ""}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (!canExtract) {
+                            alert("Pour extraire une phase, vous devez charger :\n• CSV selle\n• CSV cavalier\n• Vidéo");
+                            return;
+                          }
+                          if (isExtracted) {
+                            if (confirm("Cette phase a déjà été extraite. Voulez-vous l'extraire à nouveau ?")) {
+                              extractPhase(entry);
+                            }
+                          } else {
+                            extractPhase(entry);
+                          }
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            if (!canExtract) {
+                              alert("Pour extraire une phase, vous devez charger :\n• CSV selle\n• CSV cavalier\n• Vidéo");
+                              return;
+                            }
+                            if (isExtracted) {
+                              if (confirm("Cette phase a déjà été extraite. Voulez-vous l'extraire à nouveau ?")) {
+                                extractPhase(entry);
+                              }
+                            } else {
+                              extractPhase(entry);
+                            }
+                          }
+                        }}
+                      >
+                        {isExtracted ? "✓ Ré-extraire" : "📦 Extraire"}
                       </span>
                     </div>
                     {entry.note && <p>{entry.note}</p>}
@@ -2429,14 +2636,14 @@ function App() {
                         </dl>
                         {!series2 && (
                           <p className="feature-card-note">
-                            Charge CSV 2 pour activer cette colonne.
+                            Charge CSV cavalier pour activer cette colonne.
                           </p>
                         )}
                       </div>
                     </div>
                     <div className={`feature-card coupling-card${series2 ? "" : " is-disabled"}`}>
                       <div className="feature-card-title">
-                        <h4>Couplage (Saddle ↔ Vest)</h4>
+                        <h4>Couplage (Selle ↔ Cavalier)</h4>
                         <span className="feature-card-note">+/- 0.5 s</span>
                       </div>
                       {series2 ? (
@@ -2450,7 +2657,7 @@ function App() {
                         </dl>
                       ) : (
                         <p className="feature-card-note">
-                          Charge CSV 2 pour calculer le couplage.
+                          Charge CSV cavalier pour calculer le couplage.
                         </p>
                       )}
                     </div>
@@ -2483,12 +2690,12 @@ function App() {
               {/* Graphique combiné avec les deux courbes superposées */}
               <section className="plot-card">
                 <div className="plot-header">
-                  <h3>Comparaison des magnitudes (Saddle vs Vest)</h3>
+                  <h3>Comparaison des magnitudes (Selle vs Cavalier)</h3>
                   <div style={{ fontSize: "12px", color: "#8b95a7" }}>
                     <span style={{ color: "#ff4757", fontWeight: "600" }}>
                       ■
                     </span>{" "}
-                    CSV 1
+                    Selle
                     <span
                       style={{
                         marginLeft: "16px",
@@ -2498,7 +2705,7 @@ function App() {
                     >
                       ■
                     </span>{" "}
-                    CSV 2
+                    Cavalier
                   </div>
                 </div>
                 <Plot
@@ -2506,14 +2713,14 @@ function App() {
                     {
                       x: timesDate,
                       y: filteredMagnitude1,
-                      name: "CSV 1 (Saddle)",
+                      name: "Selle",
                       mode: "lines",
                       line: { color: "#ff4757", width: 2 },
                     },
                     {
                       x: timesDate2,
                       y: filteredMagnitude2,
-                      name: "CSV 2 (Vest)",
+                      name: "Cavalier",
                       mode: "lines",
                       line: { color: "#2bbf6a", width: 2 },
                     },
@@ -2545,7 +2752,7 @@ function App() {
                 >
                   <div>
                     <div className="plot-header">
-                      <h3>Différence (CSV 1 - CSV 2)</h3>
+                      <h3>Différence (Selle - Cavalier)</h3>
                     </div>
                     <Plot
                       data={[
@@ -2654,7 +2861,7 @@ function App() {
               {/* Graphique de corrélation */}
               <section className="plot-card">
                 <div className="plot-header">
-                  <h3>Corrélation CSV 1 vs CSV 2</h3>
+                  <h3>Corrélation Selle vs Cavalier</h3>
                 </div>
                 <Plot
                   data={[
@@ -2705,13 +2912,13 @@ function App() {
                     },
                     xaxis: {
                       ...plotLayoutBase.xaxis,
-                      title: "CSV 1 Magnitude (mg)",
+                      title: "Selle Magnitude (mg)",
                       type: "linear",
                       tickformat: undefined,
                     },
                     yaxis: {
                       ...plotLayoutBase.yaxis,
-                      title: "CSV 2 Magnitude (mg)",
+                      title: "Cavalier Magnitude (mg)",
                     },
                     margin: { l: 60, r: 20, t: 10, b: 50 },
                     shapes: [],
@@ -2735,7 +2942,7 @@ function App() {
                 >
                   <div>
                     <div className="plot-header">
-                      <h3>Accélération CSV 1 (mg)</h3>
+                      <h3>Accélération Selle (mg)</h3>
                       <div
                         style={{
                           display: "flex",
@@ -2849,7 +3056,7 @@ function App() {
 
                   <div>
                     <div className="plot-header">
-                      <h3>Accélération CSV 2 (mg)</h3>
+                      <h3>Accélération Cavalier (mg)</h3>
                       <div
                         style={{
                           display: "flex",
@@ -2974,7 +3181,7 @@ function App() {
                 >
                   <div>
                     <div className="plot-header">
-                      <h3>Gyroscope CSV 1 (mdps)</h3>
+                      <h3>Gyroscope Selle (mdps)</h3>
                       <div
                         style={{
                           display: "flex",
@@ -3088,7 +3295,7 @@ function App() {
 
                   <div>
                     <div className="plot-header">
-                      <h3>Gyroscope CSV 2 (mdps)</h3>
+                      <h3>Gyroscope Cavalier (mdps)</h3>
                       <div
                         style={{
                           display: "flex",
@@ -3431,7 +3638,7 @@ function App() {
                 Aucun fichier CSV chargé
               </h3>
               <p style={{ color: "#6b7280" }}>
-                Clique sur "Charger CSV 1" pour commencer l'analyse
+                Clique sur "Charger CSV selle" pour commencer l'analyse
               </p>
             </section>
           )}

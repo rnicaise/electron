@@ -9,4 +9,6 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("fs:writeJsonFile", filePath, data),
   toFileUrl: (filePath) => ipcRenderer.invoke("fs:toFileUrl", filePath),
   toMediaUrl: (filePath) => ipcRenderer.invoke("fs:toMediaUrl", filePath),
+  extractPhase: (options) => ipcRenderer.invoke("fs:extractPhase", options),
+  listExtractedFiles: (csvPath) => ipcRenderer.invoke("fs:listExtractedFiles", csvPath),
 });

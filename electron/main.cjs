@@ -172,3 +172,177 @@ ipcMain.handle("fs:toMediaUrl", async (_event, filePath) => {
   console.log("[toMediaUrl] output:", url);
   return url;
 });
+
+ipcMain.handle("fs:extractPhase", async (_event, { csvPath, csvPath2, videoPath, phase, csvDataSaddle, csvDataRider }) => {
+  try {
+    // Créer le dossier extraction s'il n'existe pas
+    const csvDir = path.dirname(csvPath);
+    const extractionDir = path.join(csvDir, "extraction");
+    await fsp.mkdir(extractionDir, { recursive: true });
+
+    // Générer un nom de fichier basé sur la phase avec identification temporelle
+    // Format: phaseType_startTime-endTime (ex: galop_12.50-18.75)
+    const startStr = phase.start.toFixed(2).replace('.', '_');
+    const endStr = phase.end.toFixed(2).replace('.', '_');
+    const baseName = `${phase.phaseType}_${startStr}-${endStr}`;
+
+    // Sauvegarder le CSV selle
+    const csvSaddleOutputPath = path.join(extractionDir, `${baseName}_selle.csv`);
+    await fsp.writeFile(csvSaddleOutputPath, csvDataSaddle, "utf-8");
+
+    // Sauvegarder le CSV cavalier
+    const csvRiderOutputPath = path.join(extractionDir, `${baseName}_cavalier.csv`);
+    await fsp.writeFile(csvRiderOutputPath, csvDataRider, "utf-8");
+
+    // Préparer la commande ffmpeg pour extraire la vidéo
+    let videoOutputPath = null;
+    let videoError = null;
+    
+    if (videoPath) {
+      const videoExt = path.extname(videoPath);
+      videoOutputPath = path.join(extractionDir, `${baseName}${videoExt}`);
+      
+      try {
+        // Vérifier si ffmpeg est disponible
+        const { spawn } = require('child_process');
+        
+        await new Promise((resolve, reject) => {
+          const ffmpegCheck = spawn('which', ['ffmpeg']);
+          let hasFFmpeg = false;
+          
+          ffmpegCheck.on('close', (code) => {
+            hasFFmpeg = (code === 0);
+            if (!hasFFmpeg) {
+              reject(new Error('ffmpeg not found'));
+            } else {
+              resolve();
+            }
+          });
+        });
+        
+        // Si ffmpeg est disponible, extraire la vidéo
+        await new Promise((resolve, reject) => {
+          // Utiliser les temps vidéo (avec offset appliqué)
+          const videoStart = phase.videoStart !== undefined ? phase.videoStart : phase.start;
+          const videoEnd = phase.videoEnd !== undefined ? phase.videoEnd : phase.end;
+          const args = [
+            '-i', videoPath,
+            '-ss', videoStart.toString(),
+            '-t', (videoEnd - videoStart).toString(),
+            '-c', 'copy',
+            '-avoid_negative_ts', 'make_zero',
+            videoOutputPath
+          ];
+          
+          const ffmpeg = spawn('ffmpeg', args);
+          
+          ffmpeg.on('close', (code) => {
+            if (code === 0) {
+              resolve();
+            } else {
+              reject(new Error(`ffmpeg exited with code ${code}`));
+            }
+          });
+          
+          ffmpeg.on('error', (err) => {
+            reject(err);
+          });
+        });
+      } catch (err) {
+        videoError = err.message;
+        videoOutputPath = null;
+      }
+    }
+
+    return {
+      success: true,
+      csvSaddlePath: csvSaddleOutputPath,
+      csvRiderPath: csvRiderOutputPath,
+      videoPath: videoOutputPath,
+      videoError: videoError,
+    };
+  } catch (error) {
+    console.error("[fs:extractPhase] error:", error);
+    return {
+      success: false,
+      error: error.message,
+    };
+  }
+});
+
+// Lister les fichiers extraits pour une source donnée
+ipcMain.handle("fs:listExtractedFiles", async (_event, csvPath) => {
+  if (!csvPath) return [];
+  
+  try {
+    const csvDir = path.dirname(csvPath);
+    const extractionDir = path.join(csvDir, "extraction");
+    
+    // Vérifier si le dossier existe
+    try {
+      await fsp.access(extractionDir);
+    } catch {
+      return []; // Le dossier n'existe pas encore
+    }
+    
+    const files = await fsp.readdir(extractionDir);
+    
+    // Grouper les fichiers par base name (partie commune sans _selle/_cavalier et extension)
+    // Format: phaseType_startTime-endTime (ex: galop_12_50-18_75)
+    const extractions = {};
+    for (const file of files) {
+      const ext = path.extname(file);
+      let baseName = path.basename(file, ext);
+      
+      // Retirer les suffixes _selle et _cavalier pour grouper
+      const isSaddle = baseName.endsWith('_selle');
+      const isRider = baseName.endsWith('_cavalier');
+      if (isSaddle) baseName = baseName.slice(0, -6);
+      if (isRider) baseName = baseName.slice(0, -9);
+      
+      if (!extractions[baseName]) {
+        extractions[baseName] = {
+          baseName,
+          csvSaddleFile: null,
+          csvRiderFile: null,
+          videoFile: null,
+        };
+      }
+      
+      if (ext === '.csv') {
+        if (isSaddle) {
+          extractions[baseName].csvSaddleFile = path.join(extractionDir, file);
+        } else if (isRider) {
+          extractions[baseName].csvRiderFile = path.join(extractionDir, file);
+        }
+      } else if (['.mp4', '.mov', '.m4v', '.webm'].includes(ext.toLowerCase())) {
+        extractions[baseName].videoFile = path.join(extractionDir, file);
+      }
+    }
+    
+    // Parser les noms de fichiers pour extraire le type de phase et les temps
+    // Format: phaseType_startTime-endTime (ex: galop_12_50-18_75)
+    return Object.values(extractions).map(extraction => {
+      const match = extraction.baseName.match(/^([^_]+)_(\d+_\d+)-(\d+_\d+)$/);
+      let phaseType = null;
+      let startTime = null;
+      let endTime = null;
+      
+      if (match) {
+        phaseType = match[1];
+        startTime = parseFloat(match[2].replace('_', '.'));
+        endTime = parseFloat(match[3].replace('_', '.'));
+      }
+      
+      return {
+        ...extraction,
+        phaseType,
+        startTime,
+        endTime,
+      };
+    }).filter(e => e.phaseType !== null); // Ne garder que les fichiers valides
+  } catch (error) {
+    console.error("[fs:listExtractedFiles] error:", error);
+    return [];
+  }
+});
