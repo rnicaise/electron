@@ -21,6 +21,275 @@ const median = (values) => {
     : sorted[mid];
 };
 
+const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
+
+const sliceSeriesWindow = (series, startTime, durationSeconds, filterOptions = null) => {
+  if (!series || !Array.isArray(series.times) || series.times.length === 0) {
+    return null;
+  }
+  const windowEnd = startTime + durationSeconds;
+  const indices = [];
+  series.times.forEach((time, index) => {
+    if (time >= startTime && time <= windowEnd) {
+      indices.push(index);
+    }
+  });
+
+  if (!indices.length) return null;
+
+  const sliceArray = (inputArray) => {
+    if (!Array.isArray(inputArray)) return [];
+    return indices
+      .map((idx) => inputArray[idx])
+      .filter((value) => Number.isFinite(value));
+  };
+
+  let gyroMagnitudeSource = series.magnitudeGyro;
+  if (!gyroMagnitudeSource && Array.isArray(series.gyroX)) {
+    gyroMagnitudeSource = series.gyroX.map((gx, idx) => {
+      const gy = Array.isArray(series.gyroY) ? series.gyroY[idx] || 0 : 0;
+      const gz = Array.isArray(series.gyroZ) ? series.gyroZ[idx] || 0 : 0;
+      return Math.sqrt((gx || 0) ** 2 + gy ** 2 + gz ** 2);
+    });
+  }
+
+  let accMagnitudeSource = series.magnitude;
+  if (!accMagnitudeSource && Array.isArray(series.accX)) {
+    accMagnitudeSource = series.accX.map((ax, idx) => {
+      const ay = Array.isArray(series.accY) ? series.accY[idx] || 0 : 0;
+      const az = Array.isArray(series.accZ) ? series.accZ[idx] || 0 : 0;
+      return Math.sqrt((ax || 0) ** 2 + ay ** 2 + az ** 2);
+    });
+  }
+
+  let gyroMagnitude = sliceArray(gyroMagnitudeSource);
+  let accMagnitude = sliceArray(accMagnitudeSource);
+
+  // Appliquer le filtre passe-bande si demandé
+  if (filterOptions?.enabled && series.sampleRate) {
+    gyroMagnitude = applyBandpassFilter(
+      gyroMagnitude,
+      series.sampleRate,
+      filterOptions.freqMin,
+      filterOptions.freqMax
+    );
+    accMagnitude = applyBandpassFilter(
+      accMagnitude,
+      series.sampleRate,
+      filterOptions.freqMin,
+      filterOptions.freqMax
+    );
+  }
+
+  return {
+    times: indices.map((idx) => series.times[idx]),
+    gyroMagnitude,
+    accMagnitude,
+  };
+};
+
+const rms = (values) => {
+  if (!values || !values.length) return 0;
+  const sumSquares = values.reduce((sum, value) => sum + value * value, 0);
+  return Math.sqrt(sumSquares / values.length);
+};
+
+const autocorrelationMax = (values) => {
+  if (!values || values.length < 2) return 0;
+  const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
+  const centered = values.map((value) => value - mean);
+  const variance = centered.reduce((sum, value) => sum + value * value, 0);
+  if (variance === 0) return 0;
+  let best = -Infinity;
+  for (let lag = 1; lag < centered.length; lag++) {
+    let numerator = 0;
+    for (let i = 0; i < centered.length - lag; i++) {
+      numerator += centered[i] * centered[i + lag];
+    }
+    const corr = numerator / variance;
+    if (corr > best) best = corr;
+  }
+  return Number.isFinite(best) ? best : 0;
+};
+
+const dominantFrequency = (values, sampleRate) => {
+  if (!values || values.length < 4 || !Number.isFinite(sampleRate) || sampleRate <= 0) {
+    return 0;
+  }
+  const N = values.length;
+  const real = new Array(N).fill(0);
+  const imag = new Array(N).fill(0);
+  for (let k = 0; k < N; k++) {
+    for (let n = 0; n < N; n++) {
+      const angle = (2 * Math.PI * k * n) / N;
+      real[k] += values[n] * Math.cos(angle);
+      imag[k] -= values[n] * Math.sin(angle);
+    }
+  }
+  const magnitudes = real.map((re, idx) => Math.sqrt(re * re + imag[idx] * imag[idx]));
+  let bestIdx = 1;
+  for (let i = 1; i < Math.floor(magnitudes.length / 2); i++) {
+    if (magnitudes[i] > magnitudes[bestIdx]) {
+      bestIdx = i;
+    }
+  }
+  return (bestIdx * sampleRate) / N;
+};
+
+const correlationCoefficient = (valuesA, valuesB) => {
+  if (
+    !valuesA ||
+    !valuesB ||
+    valuesA.length !== valuesB.length ||
+    valuesA.length === 0
+  ) {
+    return 0;
+  }
+  const len = valuesA.length;
+  const meanA = valuesA.reduce((sum, val) => sum + val, 0) / len;
+  const meanB = valuesB.reduce((sum, val) => sum + val, 0) / len;
+  let numerator = 0;
+  let denomA = 0;
+  let denomB = 0;
+  for (let i = 0; i < len; i++) {
+    const da = valuesA[i] - meanA;
+    const db = valuesB[i] - meanB;
+    numerator += da * db;
+    denomA += da * da;
+    denomB += db * db;
+  }
+  const denominator = Math.sqrt(denomA * denomB);
+  if (!Number.isFinite(denominator) || denominator === 0) return 0;
+  return numerator / denominator;
+};
+
+const energy = (values) => {
+  if (!values || !values.length) return 0;
+  return values.reduce((sum, val) => sum + val * val, 0);
+};
+
+// Calcul de la distance DTW (Dynamic Time Warping) avec contrainte de fenêtre
+const computeDTW = (seriesA, seriesB, windowSize = 50) => {
+  if (
+    !Array.isArray(seriesA) ||
+    !Array.isArray(seriesB) ||
+    seriesA.length === 0 ||
+    seriesB.length === 0
+  ) {
+    return null;
+  }
+
+  const n = seriesA.length;
+  const m = seriesB.length;
+
+  // Limiter la taille pour éviter des calculs trop lourds
+  const maxSize = 500;
+  let a = seriesA;
+  let b = seriesB;
+
+  // Sous-échantillonner si nécessaire
+  if (n > maxSize || m > maxSize) {
+    const stepA = Math.ceil(n / maxSize);
+    const stepB = Math.ceil(m / maxSize);
+    a = seriesA.filter((_, i) => i % stepA === 0);
+    b = seriesB.filter((_, i) => i % stepB === 0);
+  }
+
+  const nn = a.length;
+  const mm = b.length;
+
+  // Matrice DTW avec contrainte de fenêtre (Sakoe-Chiba band)
+  const dtw = Array(nn + 1)
+    .fill(null)
+    .map(() => Array(mm + 1).fill(Infinity));
+  dtw[0][0] = 0;
+
+  const w = Math.min(windowSize, Math.max(nn, mm));
+
+  for (let i = 1; i <= nn; i++) {
+    const jStart = Math.max(1, i - w);
+    const jEnd = Math.min(mm, i + w);
+
+    for (let j = jStart; j <= jEnd; j++) {
+      const cost = Math.abs(a[i - 1] - b[j - 1]);
+      dtw[i][j] = cost + Math.min(dtw[i - 1][j], dtw[i][j - 1], dtw[i - 1][j - 1]);
+    }
+  }
+
+  const distance = dtw[nn][mm];
+  if (!Number.isFinite(distance)) return null;
+
+  // Normaliser par la longueur du chemin (approximation: moyenne des longueurs)
+  const pathLength = (nn + mm) / 2;
+  
+  // Backtracking pour récupérer le chemin optimal
+  const path = [];
+  let i = nn;
+  let j = mm;
+  
+  while (i > 0 && j > 0) {
+    path.push({ i: i - 1, j: j - 1, valueA: a[i - 1], valueB: b[j - 1] });
+    
+    const diagCost = dtw[i - 1][j - 1];
+    const leftCost = dtw[i][j - 1];
+    const upCost = dtw[i - 1][j];
+    
+    if (diagCost <= leftCost && diagCost <= upCost) {
+      i -= 1;
+      j -= 1;
+    } else if (leftCost <= upCost) {
+      j -= 1;
+    } else {
+      i -= 1;
+    }
+  }
+  
+  path.reverse();
+  
+  return {
+    distance: distance / pathLength,
+    path,
+  };
+};
+
+// Filtre passe-bande Butterworth 2ème ordre simplifié
+const applyBandpassFilter = (signal, sampleRate, freqMin, freqMax) => {
+  if (!signal || !signal.length || !sampleRate || sampleRate <= 0) {
+    return signal;
+  }
+
+  // Vérifier que les fréquences sont valides
+  if (freqMin <= 0 || freqMax <= freqMin || freqMax >= sampleRate / 2) {
+    return signal;
+  }
+
+  // Filtre passe-haut puis passe-bas (approximation simple)
+  // Pour un vrai filtre Butterworth, il faudrait une bibliothèque de DSP
+  // Ici on utilise une moyenne glissante inversée pour simplifier
+  
+  const windowSizeHigh = Math.max(1, Math.round(sampleRate / freqMin));
+  const windowSizeLow = Math.max(1, Math.round(sampleRate / freqMax));
+
+  // Passe-haut: signal - moyenne glissante (retire les basses fréquences)
+  const highPass = signal.map((val, i) => {
+    const start = Math.max(0, i - Math.floor(windowSizeHigh / 2));
+    const end = Math.min(signal.length, i + Math.ceil(windowSizeHigh / 2));
+    const window = signal.slice(start, end);
+    const mean = window.reduce((sum, v) => sum + v, 0) / window.length;
+    return val - mean;
+  });
+
+  // Passe-bas: moyenne glissante (lisse le signal)
+  const filtered = highPass.map((val, i) => {
+    const start = Math.max(0, i - Math.floor(windowSizeLow / 2));
+    const end = Math.min(highPass.length, i + Math.ceil(windowSizeLow / 2));
+    const window = highPass.slice(start, end);
+    return window.reduce((sum, v) => sum + v, 0) / window.length;
+  });
+
+  return filtered;
+};
+
 const resolveKey = (fields, candidates) => {
   if (!fields) return null;
   return candidates.find((key) => fields.includes(key)) || null;
@@ -425,6 +694,202 @@ const normalizePhases = (rawEntries) => {
     .sort((a, b) => b.start - a.start);
 };
 
+const DEFAULT_METRIC_WINDOW = 2;
+
+const FEATURE_METRIC_DEFS = [
+  { key: "gyroRms", label: "RMS(|ω|)", decimals: 2 },
+  { key: "gyroDominant", label: "Fréquence dominante |ω|", decimals: 2, suffix: "Hz" },
+  { key: "gyroAutocorr", label: "Autocorr max", decimals: 2 },
+  { key: "accRms", label: "RMS(|a|)", decimals: 2 },
+  { key: "gyroAccCorr", label: "Corr(|ω|, |a|)", decimals: 2 },
+  { key: "energyRatio", label: "Énergie gyro / acc", decimals: 2 },
+];
+
+const COUPLING_METRIC_DEFS = [
+  { key: "lagZeroCorr", label: "Corr(|ω|1, |ω|2)", decimals: 2 },
+  { key: "crossCorrMax", label: "CrossCorr max +/-0.5s", decimals: 2 },
+  { key: "lagAtMaxMs", label: "Lag @ max", decimals: 0, suffix: "ms" },
+  { key: "dtwDistance", label: "Distance DTW", decimals: 2 },
+  { key: "gyroRmsRatio", label: "Ratio RMS gyro", decimals: 2 },
+  { key: "accRmsRatio", label: "Ratio RMS acc", decimals: 2 },
+];
+
+const computeWindowMetrics = (windowSlice, sampleRate = 0) => {
+  if (!windowSlice) {
+    return null;
+  }
+
+  const gyroMag = windowSlice.gyroMagnitude;
+  const accMag = windowSlice.accMagnitude;
+  if (!gyroMag?.length || !accMag?.length) {
+    return null;
+  }
+
+  const gyroRms = rms(gyroMag);
+  const accRms = rms(accMag);
+  const gyroDominant = dominantFrequency(gyroMag, sampleRate || 0);
+  const gyroAutocorr = autocorrelationMax(gyroMag);
+  const gyroAccCorr = correlationCoefficient(gyroMag, accMag);
+  const gyroEnergy = energy(gyroMag);
+  const accEnergy = energy(accMag);
+  const energyRatio = accEnergy > 0 ? gyroEnergy / accEnergy : null;
+
+  return {
+    gyroRms,
+    accRms,
+    gyroDominant,
+    gyroAutocorr,
+    gyroAccCorr,
+    energyRatio,
+  };
+};
+
+const interpolateValue = (targetTime, times, values) => {
+  if (
+    !Array.isArray(times) ||
+    !Array.isArray(values) ||
+    times.length !== values.length ||
+    times.length === 0
+  ) {
+    return null;
+  }
+
+  if (targetTime < times[0] || targetTime > times[times.length - 1]) {
+    return null;
+  }
+
+  let left = 0;
+  let right = times.length - 1;
+  while (right - left > 1) {
+    const mid = Math.floor((left + right) / 2);
+    if (times[mid] === targetTime) {
+      return values[mid];
+    }
+    if (times[mid] < targetTime) {
+      left = mid;
+    } else {
+      right = mid;
+    }
+  }
+
+  const span = times[right] - times[left];
+  if (span === 0) {
+    return values[left];
+  }
+  const ratio = (targetTime - times[left]) / span;
+  const v0 = values[left];
+  const v1 = values[right];
+  return v0 + ratio * (v1 - v0);
+};
+
+const alignWindowSamples = (
+  referenceTimes,
+  referenceValues,
+  targetTimes,
+  targetValues,
+  fallbackDtSeconds = null,
+) => {
+  if (
+    !Array.isArray(referenceTimes) ||
+    !Array.isArray(referenceValues) ||
+    !Array.isArray(targetTimes) ||
+    !Array.isArray(targetValues) ||
+    referenceTimes.length === 0 ||
+    targetTimes.length === 0
+  ) {
+    return null;
+  }
+
+  const alignedRef = [];
+  const alignedTarget = [];
+  const usedTimes = [];
+  const step = Math.max(1, Math.floor(referenceTimes.length / 1500));
+
+  for (let i = 0; i < referenceTimes.length; i += step) {
+    const t = referenceTimes[i];
+    const refVal = referenceValues[i];
+    const interpolated = interpolateValue(t, targetTimes, targetValues);
+    if (!Number.isFinite(refVal) || !Number.isFinite(interpolated)) {
+      continue;
+    }
+    alignedRef.push(refVal);
+    alignedTarget.push(interpolated);
+    usedTimes.push(t);
+  }
+
+  if (alignedRef.length < 5) {
+    return null;
+  }
+
+  let dtSeconds = 0;
+  if (usedTimes.length > 1) {
+    const total = usedTimes[usedTimes.length - 1] - usedTimes[0];
+    dtSeconds = total > 0 ? total / (usedTimes.length - 1) : 0;
+  }
+
+  if ((!Number.isFinite(dtSeconds) || dtSeconds <= 0) && Number.isFinite(fallbackDtSeconds)) {
+    dtSeconds = fallbackDtSeconds;
+  }
+
+  if (!Number.isFinite(dtSeconds) || dtSeconds <= 0) {
+    return null;
+  }
+
+  return {
+    reference: alignedRef,
+    target: alignedTarget,
+    dtSeconds,
+  };
+};
+
+const computeBestCrossCorrelation = (seriesA, seriesB, dtSeconds, maxLagSeconds) => {
+  if (
+    !Array.isArray(seriesA) ||
+    !Array.isArray(seriesB) ||
+    seriesA.length !== seriesB.length ||
+    seriesA.length < 5
+  ) {
+    return null;
+  }
+  if (!Number.isFinite(dtSeconds) || dtSeconds <= 0 || !Number.isFinite(maxLagSeconds)) {
+    return null;
+  }
+
+  const maxLagSamples = Math.max(1, Math.round(maxLagSeconds / dtSeconds));
+  let bestCorr = null;
+  let bestLag = 0;
+
+  for (let lag = -maxLagSamples; lag <= maxLagSamples; lag++) {
+    const overlap = seriesA.length - Math.abs(lag);
+    if (overlap < 5) continue;
+    let startA = 0;
+    let startB = 0;
+    if (lag > 0) {
+      startA = lag;
+    } else if (lag < 0) {
+      startB = -lag;
+    }
+    const segmentA = seriesA.slice(startA, startA + overlap);
+    const segmentB = seriesB.slice(startB, startB + overlap);
+    const corr = correlationCoefficient(segmentA, segmentB);
+    if (!Number.isFinite(corr)) continue;
+    if (bestCorr === null || Math.abs(corr) > Math.abs(bestCorr)) {
+      bestCorr = corr;
+      bestLag = lag;
+    }
+  }
+
+  if (bestCorr === null) {
+    return null;
+  }
+
+  return {
+    corr: bestCorr,
+    lagSamples: bestLag,
+    lagSeconds: bestLag * dtSeconds,
+  };
+};
+
 function App() {
   const videoRef = useRef(null);
   const [csvPath, setCsvPath] = useState("");
@@ -440,6 +905,7 @@ function App() {
   const [editingPhaseId, setEditingPhaseId] = useState(null);
   const [pendingStart, setPendingStart] = useState(null);
   const [pendingEnd, setPendingEnd] = useState(null);
+  const [metricWindow, setMetricWindow] = useState(DEFAULT_METRIC_WINDOW);
   const [annotationError, setAnnotationError] = useState("");
   const [error, setError] = useState("");
   const [videoError, setVideoError] = useState("");
@@ -457,6 +923,7 @@ function App() {
     gx: true,
     gy: true,
     gz: true,
+    magnitude: true,
   });
   const [visibleAccTraces2, setVisibleAccTraces2] = useState({
     ax: true,
@@ -468,17 +935,36 @@ function App() {
     gx: true,
     gy: true,
     gz: true,
+    magnitude: true,
   });
+  const [mediaPanelTab, setMediaPanelTab] = useState("sync");
+
+  // États pour le filtre passe-bande
+  const [bandpassEnabled, setBandpassEnabled] = useState(false);
+  const [bandpassFreqMin, setBandpassFreqMin] = useState(0.5);
+  const [bandpassFreqMax, setBandpassFreqMax] = useState(20);
 
   const timesDate = useMemo(() => {
     if (!series) return [];
     return series.times.map((t) => new Date(t * 1000));
   }, [series]);
 
+  const filteredMagnitude1 = useMemo(() => {
+    if (!series) return [];
+    if (!bandpassEnabled) return series.magnitude;
+    return applyBandpassFilter(series.magnitude, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax);
+  }, [series, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
+
   const timesDate2 = useMemo(() => {
     if (!series2) return [];
     return series2.times.map((t) => new Date((t + csv2Offset) * 1000));
   }, [series2, csv2Offset]);
+
+  const filteredMagnitude2 = useMemo(() => {
+    if (!series2) return [];
+    if (!bandpassEnabled) return series2.magnitude;
+    return applyBandpassFilter(series2.magnitude, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax);
+  }, [series2, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
 
   const duration = useMemo(() => {
     if (!series) return 0;
@@ -791,10 +1277,16 @@ function App() {
     if (!series) return [];
     const traces = [];
 
+    // Appliquer le filtre si activé
+    const accXData = bandpassEnabled ? applyBandpassFilter(series.accX, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series.accX;
+    const accYData = bandpassEnabled ? applyBandpassFilter(series.accY, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series.accY;
+    const accZData = bandpassEnabled ? applyBandpassFilter(series.accZ, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series.accZ;
+    const magnitudeData = bandpassEnabled ? applyBandpassFilter(series.magnitude, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series.magnitude;
+
     if (visibleAccTraces.ax) {
       traces.push({
         x: timesDate,
-        y: series.accX,
+        y: accXData,
         name: "ax",
         mode: "lines",
         line: { color: "#2f8cff", width: 1 },
@@ -804,7 +1296,7 @@ function App() {
     if (visibleAccTraces.ay) {
       traces.push({
         x: timesDate,
-        y: series.accY,
+        y: accYData,
         name: "ay",
         mode: "lines",
         line: { color: "#00c2b2", width: 1 },
@@ -814,7 +1306,7 @@ function App() {
     if (visibleAccTraces.az) {
       traces.push({
         x: timesDate,
-        y: series.accZ,
+        y: accZData,
         name: "az",
         mode: "lines",
         line: { color: "#f5b73b", width: 1 },
@@ -824,7 +1316,7 @@ function App() {
     if (visibleAccTraces.magnitude) {
       traces.push({
         x: timesDate,
-        y: series.magnitude,
+        y: magnitudeData,
         name: "magnitude",
         mode: "lines",
         line: { color: "#ff4757", width: 1 },
@@ -832,17 +1324,22 @@ function App() {
     }
 
     return traces;
-  }, [series, timesDate, visibleAccTraces]);
+  }, [series, timesDate, visibleAccTraces, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
 
   // Données pour le graphique acc du CSV 2
   const accPlotData2 = useMemo(() => {
     if (!series2) return [];
     const traces = [];
 
+    // Appliquer le filtre si activé
+    const accXData = bandpassEnabled ? applyBandpassFilter(series2.accX, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series2.accX;
+    const accYData = bandpassEnabled ? applyBandpassFilter(series2.accY, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series2.accY;
+    const accZData = bandpassEnabled ? applyBandpassFilter(series2.accZ, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series2.accZ;
+
     if (visibleAccTraces2.ax) {
       traces.push({
         x: timesDate2,
-        y: series2.accX,
+        y: accXData,
         name: "ax",
         mode: "lines",
         line: { color: "#fc5b3f", width: 1 },
@@ -852,7 +1349,7 @@ function App() {
     if (visibleAccTraces2.ay) {
       traces.push({
         x: timesDate2,
-        y: series2.accY,
+        y: accYData,
         name: "ay",
         mode: "lines",
         line: { color: "#8c7bff", width: 1 },
@@ -862,7 +1359,7 @@ function App() {
     if (visibleAccTraces2.az) {
       traces.push({
         x: timesDate2,
-        y: series2.accZ,
+        y: accZData,
         name: "az",
         mode: "lines",
         line: { color: "#2bbf6a", width: 1 },
@@ -875,9 +1372,10 @@ function App() {
         const az = series2.accZ[i];
         return Math.sqrt(ax * ax + ay * ay + az * az);
       });
+      const magnitudeData = bandpassEnabled ? applyBandpassFilter(magnitude, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : magnitude;
       traces.push({
         x: timesDate2,
-        y: magnitude,
+        y: magnitudeData,
         name: "magnitude",
         mode: "lines",
         line: { color: "#ff4757", width: 1 },
@@ -885,16 +1383,21 @@ function App() {
     }
 
     return traces;
-  }, [series2, timesDate2, visibleAccTraces2]);
+  }, [series2, timesDate2, visibleAccTraces2, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
 
   const gyroPlotData = useMemo(() => {
     if (!series) return [];
     const traces = [];
 
+    // Appliquer le filtre si activé
+    const gyroXData = bandpassEnabled ? applyBandpassFilter(series.gyroX, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series.gyroX;
+    const gyroYData = bandpassEnabled ? applyBandpassFilter(series.gyroY, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series.gyroY;
+    const gyroZData = bandpassEnabled ? applyBandpassFilter(series.gyroZ, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series.gyroZ;
+
     if (visibleGyroTraces.gx) {
       traces.push({
         x: timesDate,
-        y: series.gyroX,
+        y: gyroXData,
         name: "gx",
         mode: "lines",
         line: { color: "#fc5b3f", width: 1 },
@@ -904,7 +1407,7 @@ function App() {
     if (visibleGyroTraces.gy) {
       traces.push({
         x: timesDate,
-        y: series.gyroY,
+        y: gyroYData,
         name: "gy",
         mode: "lines",
         line: { color: "#8c7bff", width: 1 },
@@ -914,25 +1417,46 @@ function App() {
     if (visibleGyroTraces.gz) {
       traces.push({
         x: timesDate,
-        y: series.gyroZ,
+        y: gyroZData,
         name: "gz",
         mode: "lines",
         line: { color: "#2bbf6a", width: 1 },
       });
     }
 
+    if (visibleGyroTraces.magnitude) {
+      const magnitude = series.gyroX.map((gx, i) => {
+        const gy = series.gyroY[i];
+        const gz = series.gyroZ[i];
+        return Math.sqrt(gx * gx + gy * gy + gz * gz);
+      });
+      const magnitudeData = bandpassEnabled ? applyBandpassFilter(magnitude, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : magnitude;
+      traces.push({
+        x: timesDate,
+        y: magnitudeData,
+        name: "magnitude",
+        mode: "lines",
+        line: { color: "#ff4757", width: 1 },
+      });
+    }
+
     return traces;
-  }, [series, timesDate, visibleGyroTraces]);
+  }, [series, timesDate, visibleGyroTraces, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
 
   // Données pour le graphique gyro du CSV 2
   const gyroPlotData2 = useMemo(() => {
     if (!series2) return [];
     const traces = [];
 
+    // Appliquer le filtre si activé
+    const gyroXData = bandpassEnabled ? applyBandpassFilter(series2.gyroX, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series2.gyroX;
+    const gyroYData = bandpassEnabled ? applyBandpassFilter(series2.gyroY, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series2.gyroY;
+    const gyroZData = bandpassEnabled ? applyBandpassFilter(series2.gyroZ, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series2.gyroZ;
+
     if (visibleGyroTraces2.gx) {
       traces.push({
         x: timesDate2,
-        y: series2.gyroX,
+        y: gyroXData,
         name: "gx",
         mode: "lines",
         line: { color: "#fc5b3f", width: 1 },
@@ -942,7 +1466,7 @@ function App() {
     if (visibleGyroTraces2.gy) {
       traces.push({
         x: timesDate2,
-        y: series2.gyroY,
+        y: gyroYData,
         name: "gy",
         mode: "lines",
         line: { color: "#8c7bff", width: 1 },
@@ -952,15 +1476,31 @@ function App() {
     if (visibleGyroTraces2.gz) {
       traces.push({
         x: timesDate2,
-        y: series2.gyroZ,
+        y: gyroZData,
         name: "gz",
         mode: "lines",
         line: { color: "#2bbf6a", width: 1 },
       });
     }
 
+    if (visibleGyroTraces2.magnitude) {
+      const magnitude = series2.gyroX.map((gx, i) => {
+        const gy = series2.gyroY[i];
+        const gz = series2.gyroZ[i];
+        return Math.sqrt(gx * gx + gy * gy + gz * gz);
+      });
+      const magnitudeData = bandpassEnabled ? applyBandpassFilter(magnitude, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : magnitude;
+      traces.push({
+        x: timesDate2,
+        y: magnitudeData,
+        name: "magnitude",
+        mode: "lines",
+        line: { color: "#ff4757", width: 1 },
+      });
+    }
+
     return traces;
-  }, [series2, timesDate2, visibleGyroTraces2]);
+  }, [series2, timesDate2, visibleGyroTraces2, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
 
   // Données alignées pour la comparaison (optimisé)
   const alignedData = useMemo(() => {
@@ -1002,9 +1542,9 @@ function App() {
 
     for (let i = 0; i < series.times.length; i += step) {
       const t1 = series.times[i];
-      const m1 = series.magnitude[i];
+      const m1 = filteredMagnitude1[i];
       // Appliquer l'offset CSV2 lors de l'interpolation
-      const m2 = interpolate(t1 - csv2Offset, series2.times, series2.magnitude);
+      const m2 = interpolate(t1 - csv2Offset, series2.times, filteredMagnitude2);
 
       mag1.push(m1);
       mag2Aligned.push(m2);
@@ -1012,7 +1552,7 @@ function App() {
     }
 
     return { mag1, mag2Aligned, timesAligned };
-  }, [series, series2, csv2Offset]);
+  }, [series, series2, csv2Offset, filteredMagnitude1, filteredMagnitude2]);
 
   // Données de différence (optimisé)
   const differenceData = useMemo(() => {
@@ -1022,6 +1562,54 @@ function App() {
       (t, i) => alignedData.mag1[i] - alignedData.mag2Aligned[i],
     );
   }, [alignedData, series]);
+
+  // Calcul du DTW glissant sur toute la durée
+  const dtwOverTime = useMemo(() => {
+    if (!series || !series2 || !filteredMagnitude1 || !filteredMagnitude2) return null;
+
+    const windowDuration = 2; // Fenêtre de 2 secondes
+    const stepSize = 0.5; // Calcul tous les 0.5s
+    const maxTime = Math.min(
+      series.times[series.times.length - 1],
+      series2.times[series2.times.length - 1] + csv2Offset
+    );
+
+    const times = [];
+    const distances = [];
+    const correlations = [];
+
+    for (let t = windowDuration / 2; t < maxTime - windowDuration / 2; t += stepSize) {
+      const filterOptions = bandpassEnabled ? { enabled: true, freqMin: bandpassFreqMin, freqMax: bandpassFreqMax } : null;
+      
+      const slice1 = sliceSeriesWindow(series, t - windowDuration / 2, windowDuration, filterOptions);
+      const slice2 = sliceSeriesWindow(series2, t - windowDuration / 2 - csv2Offset, windowDuration, filterOptions);
+
+      if (!slice1?.gyroMagnitude?.length || !slice2?.gyroMagnitude?.length) continue;
+
+      // Aligner les deux fenêtres
+      const alignedTimesSecondary = slice2.times.map((time) => time + csv2Offset);
+      const fallbackDtSeconds = series?.sampleRate && series.sampleRate > 0 ? 1 / series.sampleRate : null;
+
+      const aligned = alignWindowSamples(
+        slice1.times,
+        slice1.gyroMagnitude,
+        alignedTimesSecondary,
+        slice2.gyroMagnitude,
+        fallbackDtSeconds,
+      );
+
+      if (!aligned) continue;
+
+      const dtwResult = computeDTW(aligned.reference, aligned.target, 50);
+      const corr = correlationCoefficient(aligned.reference, aligned.target);
+
+      times.push(t);
+      distances.push(dtwResult?.distance ?? null);
+      correlations.push(Number.isFinite(corr) ? corr : null);
+    }
+
+    return { times, distances, correlations };
+  }, [series, series2, csv2Offset, filteredMagnitude1, filteredMagnitude2, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
 
   const markerShape = useMemo(() => {
     const markerX = new Date(currentTime * 1000);
@@ -1085,6 +1673,128 @@ function App() {
   }, [pendingStart, pendingEnd]);
 
   const isEditingPhase = Boolean(editingPhaseId);
+
+  const safeMetricWindow = useMemo(() => clamp(metricWindow, 0.25, 10), [metricWindow]);
+
+  const currentWindowSlicePrimary = useMemo(() => {
+    if (!series) return null;
+    const windowStart = Math.max(0, currentTime - safeMetricWindow / 2);
+    const filterOptions = bandpassEnabled ? { enabled: true, freqMin: bandpassFreqMin, freqMax: bandpassFreqMax } : null;
+    return sliceSeriesWindow(series, windowStart, safeMetricWindow, filterOptions);
+  }, [series, currentTime, safeMetricWindow, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
+
+  const currentWindowSliceSecondary = useMemo(() => {
+    if (!series2) return null;
+    const windowStart = currentTime - safeMetricWindow / 2 - csv2Offset;
+    const filterOptions = bandpassEnabled ? { enabled: true, freqMin: bandpassFreqMin, freqMax: bandpassFreqMax } : null;
+    return sliceSeriesWindow(series2, windowStart, safeMetricWindow, filterOptions);
+  }, [series2, currentTime, safeMetricWindow, csv2Offset, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
+
+  const windowMetricsPrimary = useMemo(() => {
+    return computeWindowMetrics(currentWindowSlicePrimary, series?.sampleRate || 0);
+  }, [currentWindowSlicePrimary, series]);
+
+  const windowMetricsSecondary = useMemo(() => {
+    return computeWindowMetrics(currentWindowSliceSecondary, series2?.sampleRate || 0);
+  }, [currentWindowSliceSecondary, series2]);
+
+  const crossMetrics = useMemo(() => {
+    if (!series2) {
+      return null;
+    }
+
+    const gyroRmsRatio =
+      Number.isFinite(windowMetricsPrimary?.gyroRms) &&
+      Number.isFinite(windowMetricsSecondary?.gyroRms) &&
+      windowMetricsPrimary.gyroRms !== 0
+        ? windowMetricsSecondary.gyroRms / windowMetricsPrimary.gyroRms
+        : null;
+
+    const accRmsRatio =
+      Number.isFinite(windowMetricsPrimary?.accRms) &&
+      Number.isFinite(windowMetricsSecondary?.accRms) &&
+      windowMetricsPrimary.accRms !== 0
+        ? windowMetricsSecondary.accRms / windowMetricsPrimary.accRms
+        : null;
+
+    const baseResult = {
+      lagZeroCorr: null,
+      crossCorrMax: null,
+      lagAtMaxMs: null,
+      gyroRmsRatio,
+      accRmsRatio,
+    };
+
+    if (
+      !currentWindowSlicePrimary ||
+      !currentWindowSliceSecondary ||
+      !currentWindowSlicePrimary.gyroMagnitude?.length ||
+      !currentWindowSliceSecondary.gyroMagnitude?.length
+    ) {
+      return baseResult;
+    }
+
+    const alignedTimesSecondary = currentWindowSliceSecondary.times.map((time) => time + csv2Offset);
+    const fallbackDtSeconds =
+      series?.sampleRate && series.sampleRate > 0 ? 1 / series.sampleRate : null;
+
+    const aligned = alignWindowSamples(
+      currentWindowSlicePrimary.times,
+      currentWindowSlicePrimary.gyroMagnitude,
+      alignedTimesSecondary,
+      currentWindowSliceSecondary.gyroMagnitude,
+      fallbackDtSeconds,
+    );
+
+    if (!aligned) {
+      return baseResult;
+    }
+
+    const lagZeroCorr = correlationCoefficient(aligned.reference, aligned.target);
+    const crossCorr = computeBestCrossCorrelation(
+      aligned.reference,
+      aligned.target,
+      aligned.dtSeconds,
+      0.5,
+    );
+
+    // Calcul de la distance DTW
+    const dtwResult = computeDTW(aligned.reference, aligned.target, 50);
+
+    return {
+      ...baseResult,
+      lagZeroCorr: Number.isFinite(lagZeroCorr) ? lagZeroCorr : null,
+      crossCorrMax: crossCorr?.corr ?? null,
+      lagAtMaxMs:
+        crossCorr?.lagSeconds !== undefined && crossCorr?.lagSeconds !== null
+          ? crossCorr.lagSeconds * 1000
+          : null,
+      dtwDistance: dtwResult?.distance ?? null,
+      dtwPath: dtwResult?.path ?? null,
+    };
+  }, [
+    series,
+    series2,
+    csv2Offset,
+    currentWindowSlicePrimary,
+    currentWindowSliceSecondary,
+    windowMetricsPrimary,
+    windowMetricsSecondary,
+  ]);
+
+  const formatMetricValue = (metrics, definition) => {
+    const decimals =
+      Number.isFinite(definition.decimals) && definition.decimals >= 0
+        ? definition.decimals
+        : 2;
+    const suffix = definition.suffix || "";
+    const value = metrics?.[definition.key];
+    if (!Number.isFinite(value)) {
+      return "N/A";
+    }
+    const formatted = value.toFixed(decimals);
+    return suffix ? `${formatted} ${suffix}` : formatted;
+  };
 
   const plotLayoutBase = useMemo(() => {
     return {
@@ -1344,6 +2054,90 @@ function App() {
           )}
 
           <div className="panel-section">
+            <h2>Filtrage</h2>
+            <p
+              style={{
+                fontSize: "13px",
+                color: "#8b95a7",
+                marginBottom: "12px",
+              }}
+            >
+              Filtre passe-bande pour isoler certaines fréquences.
+            </p>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={bandpassEnabled}
+                  onChange={(e) => setBandpassEnabled(e.target.checked)}
+                />
+                <span style={{ fontSize: "13px", color: "#cdd6e5" }}>Activer le filtre</span>
+              </label>
+            </div>
+            <div style={{ display: "grid", gap: "10px" }}>
+              <div>
+                <label className="form-label" style={{ marginBottom: "6px", display: "block" }}>
+                  Fréquence min (Hz)
+                </label>
+                <input
+                  type="number"
+                  min="0.1"
+                  max={bandpassFreqMax - 0.1}
+                  step="0.5"
+                  value={bandpassFreqMin}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    if (!isNaN(val) && val > 0) {
+                      setBandpassFreqMin(Math.min(val, bandpassFreqMax - 0.1));
+                    }
+                  }}
+                  disabled={!bandpassEnabled}
+                  style={{
+                    width: "100%",
+                    padding: "8px",
+                    borderRadius: "0",
+                    border: "1px solid rgba(255,255,255,0.1)",
+                    background: "rgba(10,14,22,0.6)",
+                    color: "var(--ink)",
+                    fontSize: "14px",
+                  }}
+                />
+              </div>
+              <div>
+                <label className="form-label" style={{ marginBottom: "6px", display: "block" }}>
+                  Fréquence max (Hz)
+                </label>
+                <input
+                  type="number"
+                  min={bandpassFreqMin + 0.1}
+                  max="100"
+                  step="0.5"
+                  value={bandpassFreqMax}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    if (!isNaN(val) && val > bandpassFreqMin) {
+                      setBandpassFreqMax(val);
+                    }
+                  }}
+                  disabled={!bandpassEnabled}
+                  style={{
+                    width: "100%",
+                    padding: "8px",
+                    borderRadius: "0",
+                    border: "1px solid rgba(255,255,255,0.1)",
+                    background: "rgba(10,14,22,0.6)",
+                    color: "var(--ink)",
+                    fontSize: "14px",
+                  }}
+                />
+              </div>
+              <div style={{ fontSize: "11px", color: "#8b95a7", marginTop: "4px" }}>
+                Bande passante : {bandpassFreqMin.toFixed(1)} - {bandpassFreqMax.toFixed(1)} Hz
+              </div>
+            </div>
+          </div>
+
+          <div className="panel-section">
             <h2>Phases</h2>
             {isEditingPhase && (
               <div className="editing-banner">
@@ -1507,13 +2301,7 @@ function App() {
 
         <main className="main">
           {series && videoPath ? (
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "1fr 1fr",
-                gap: "18px",
-              }}
-            >
+            <div className="media-row">
               <section className="video-card" style={{ margin: 0 }}>
                 <div className="video-shell">
                   <video
@@ -1530,42 +2318,144 @@ function App() {
                 </div>
                 {videoError && <div className="error">{videoError}</div>}
               </section>
-
-              <section className="plot-card" style={{ margin: 0 }}>
+              <section className="plot-card switchable-panel" style={{ margin: 0 }}>
                 <div className="plot-header">
-                  <h3>Synchronisation</h3>
-                  <div style={{ display: "flex", gap: "8px" }}>
+                  <h3>
+                    {mediaPanelTab === "sync"
+                      ? "Synchronisation"
+                      : "Features (fenêtre courante)"}
+                  </h3>
+                  <div className="panel-toggle">
                     <button
-                      className={syncGraphTab === "acc" ? "primary" : "ghost"}
-                      onClick={() => setSyncGraphTab("acc")}
-                      style={{ padding: "4px 12px", fontSize: "13px" }}
+                      className={mediaPanelTab === "sync" ? "primary" : "ghost"}
+                      onClick={() => setMediaPanelTab("sync")}
                     >
-                      Accéléromètre
+                      Graphique
                     </button>
                     <button
-                      className={syncGraphTab === "gyro" ? "primary" : "ghost"}
-                      onClick={() => setSyncGraphTab("gyro")}
-                      style={{ padding: "4px 12px", fontSize: "13px" }}
+                      className={mediaPanelTab === "features" ? "primary" : "ghost"}
+                      onClick={() => setMediaPanelTab("features")}
                     >
-                      Gyroscope
+                      Features
                     </button>
                   </div>
                 </div>
-                <Plot
-                  data={syncGraphTab === "acc" ? accPlotData : gyroPlotData}
-                  layout={{
-                    ...plotLayoutBase,
-                    title: { text: "", font: { color: "#e8edf8", size: 14 } },
-                    shapes: shapesWithMarker,
-                    annotations: phaseLayoutAnnotations,
-                    margin: { l: 50, r: 20, t: 10, b: 40 },
-                  }}
-                  config={{ displaylogo: false, responsive: true }}
-                  onClick={onPlotClick}
-                  style={{ width: "100%", height: "100%" }}
-                  useResizeHandler
-                  plotly={Plotly}
-                />
+                {mediaPanelTab === "sync" ? (
+                  <>
+                    <div className="plot-subnav">
+                      <button
+                        className={syncGraphTab === "acc" ? "primary" : "ghost"}
+                        onClick={() => setSyncGraphTab("acc")}
+                      >
+                        Accéléromètre
+                      </button>
+                      <button
+                        className={syncGraphTab === "gyro" ? "primary" : "ghost"}
+                        onClick={() => setSyncGraphTab("gyro")}
+                      >
+                        Gyroscope
+                      </button>
+                    </div>
+                    <Plot
+                      data={syncGraphTab === "acc" ? accPlotData : gyroPlotData}
+                      layout={{
+                        ...plotLayoutBase,
+                        title: { text: "", font: { color: "#e8edf8", size: 14 } },
+                        shapes: shapesWithMarker,
+                        annotations: phaseLayoutAnnotations,
+                        margin: { l: 50, r: 20, t: 10, b: 40 },
+                      }}
+                      config={{ displaylogo: false, responsive: true }}
+                      onClick={onPlotClick}
+                      style={{ width: "100%", height: "100%" }}
+                      useResizeHandler
+                      plotly={Plotly}
+                    />
+                  </>
+                ) : (
+                  <div className="feature-panel">
+                    <div className="feature-card-header">
+                      <p className="muted">
+                        Calculées sur {safeMetricWindow.toFixed(2)}s autour du curseur.
+                      </p>
+                      <label className="window-input">
+                        Fenêtre (s)
+                        <input
+                          type="number"
+                          min="0.25"
+                          max="10"
+                          step="0.25"
+                          value={metricWindow}
+                          onChange={(event) => {
+                            const nextValue = Number(event.target.value);
+                            if (Number.isNaN(nextValue)) {
+                              setMetricWindow(DEFAULT_METRIC_WINDOW);
+                            } else {
+                              setMetricWindow(clamp(nextValue, 0.25, 10));
+                            }
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <div className="feature-columns">
+                      <div className="feature-card">
+                        <div className="feature-card-title">
+                          <h4>Saddle (CSV1)</h4>
+                          <span className="feature-card-note">Source principale</span>
+                        </div>
+                        <dl className="feature-grid">
+                          {FEATURE_METRIC_DEFS.map((definition) => (
+                            <div key={`csv1-${definition.key}`}>
+                              <dt>{definition.label}</dt>
+                              <dd>{formatMetricValue(windowMetricsPrimary, definition)}</dd>
+                            </div>
+                          ))}
+                        </dl>
+                      </div>
+                      <div className={`feature-card${series2 ? "" : " is-disabled"}`}>
+                        <div className="feature-card-title">
+                          <h4>Vest (CSV2)</h4>
+                          <span className="feature-card-note">
+                            {series2 ? "Synchronisé" : "N/A"}
+                          </span>
+                        </div>
+                        <dl className="feature-grid">
+                          {FEATURE_METRIC_DEFS.map((definition) => (
+                            <div key={`csv2-${definition.key}`}>
+                              <dt>{definition.label}</dt>
+                              <dd>{formatMetricValue(windowMetricsSecondary, definition)}</dd>
+                            </div>
+                          ))}
+                        </dl>
+                        {!series2 && (
+                          <p className="feature-card-note">
+                            Charge CSV 2 pour activer cette colonne.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <div className={`feature-card coupling-card${series2 ? "" : " is-disabled"}`}>
+                      <div className="feature-card-title">
+                        <h4>Couplage (Saddle ↔ Vest)</h4>
+                        <span className="feature-card-note">+/- 0.5 s</span>
+                      </div>
+                      {series2 ? (
+                        <dl className="feature-grid coupling-grid">
+                          {COUPLING_METRIC_DEFS.map((definition) => (
+                            <div key={`coupling-${definition.key}`}>
+                              <dt>{definition.label}</dt>
+                              <dd>{formatMetricValue(crossMetrics ?? {}, definition)}</dd>
+                            </div>
+                          ))}
+                        </dl>
+                      ) : (
+                        <p className="feature-card-note">
+                          Charge CSV 2 pour calculer le couplage.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
               </section>
             </div>
           ) : (
@@ -1615,14 +2505,14 @@ function App() {
                   data={[
                     {
                       x: timesDate,
-                      y: series.magnitude,
+                      y: filteredMagnitude1,
                       name: "CSV 1 (Saddle)",
                       mode: "lines",
                       line: { color: "#ff4757", width: 2 },
                     },
                     {
                       x: timesDate2,
-                      y: series2.magnitude,
+                      y: filteredMagnitude2,
                       name: "CSV 2 (Vest)",
                       mode: "lines",
                       line: { color: "#2bbf6a", width: 2 },
@@ -1702,47 +2592,28 @@ function App() {
 
                   <div>
                     <div className="plot-header">
-                      <h3>Corrélation CSV 1 vs CSV 2</h3>
+                      <h3>Similarité DTW au fil du temps</h3>
+                      <div style={{ fontSize: "11px", color: "#8b95a7" }}>
+                        Fenêtre glissante 2s • Plus la distance est faible, plus les signaux sont similaires
+                      </div>
                     </div>
                     <Plot
                       data={[
                         {
-                          x: alignedData?.mag1 || [],
-                          y: alignedData?.mag2Aligned || [],
-                          mode: "markers",
-                          type: "scatter",
-                          marker: {
-                            color: alignedData?.timesAligned || [],
-                            colorscale: "Viridis",
-                            size: 3,
-                            opacity: 0.6,
-                            showscale: false,
-                          },
-                          name: "Points",
+                          x: dtwOverTime?.times.map(t => new Date(t * 1000)) || [],
+                          y: dtwOverTime?.distances || [],
+                          name: "Distance DTW",
+                          mode: "lines",
+                          line: { color: "#ff4757", width: 2 },
+                          yaxis: "y",
                         },
                         {
-                          x: [
-                            0,
-                            Math.max(
-                              ...(alignedData?.mag1 || [0]),
-                              ...(alignedData?.mag2Aligned || [0]),
-                            ),
-                          ],
-                          y: [
-                            0,
-                            Math.max(
-                              ...(alignedData?.mag1 || [0]),
-                              ...(alignedData?.mag2Aligned || [0]),
-                            ),
-                          ],
+                          x: dtwOverTime?.times.map(t => new Date(t * 1000)) || [],
+                          y: dtwOverTime?.correlations || [],
+                          name: "Corrélation",
                           mode: "lines",
-                          line: {
-                            color: "rgba(255,255,255,0.3)",
-                            dash: "dash",
-                            width: 1,
-                          },
-                          name: "y=x",
-                          showlegend: false,
+                          line: { color: "#2bbf6a", width: 2 },
+                          yaxis: "y2",
                         },
                       ]}
                       layout={{
@@ -1751,26 +2622,105 @@ function App() {
                           text: "",
                           font: { color: "#e8edf8", size: 16 },
                         },
-                        xaxis: {
-                          ...plotLayoutBase.xaxis,
-                          title: "CSV 1 Magnitude (mg)",
-                          type: "linear",
-                          tickformat: undefined,
-                        },
                         yaxis: {
                           ...plotLayoutBase.yaxis,
-                          title: "CSV 2 Magnitude (mg)",
+                          title: "Distance DTW",
+                          titlefont: { color: "#ff4757" },
+                          tickfont: { color: "#ff4757" },
                         },
-                        margin: { l: 60, r: 20, t: 10, b: 50 },
-                        shapes: [],
+                        yaxis2: {
+                          title: "Corrélation",
+                          overlaying: "y",
+                          side: "right",
+                          titlefont: { color: "#2bbf6a" },
+                          tickfont: { color: "#2bbf6a" },
+                          gridcolor: "rgba(255,255,255,0.0)",
+                          zeroline: true,
+                          zerolinecolor: "rgba(255,255,255,0.15)",
+                        },
+                        shapes: [markerShape],
+                        margin: { l: 60, r: 60, t: 10, b: 40 },
                       }}
                       config={{ displaylogo: false, responsive: true }}
+                      onClick={onPlotClick}
                       style={{ width: "100%", height: "320px" }}
                       useResizeHandler
                       plotly={Plotly}
                     />
                   </div>
                 </div>
+              </section>
+
+              {/* Graphique de corrélation */}
+              <section className="plot-card">
+                <div className="plot-header">
+                  <h3>Corrélation CSV 1 vs CSV 2</h3>
+                </div>
+                <Plot
+                  data={[
+                    {
+                      x: alignedData?.mag1 || [],
+                      y: alignedData?.mag2Aligned || [],
+                      mode: "markers",
+                      type: "scatter",
+                      marker: {
+                        color: alignedData?.timesAligned || [],
+                        colorscale: "Viridis",
+                        size: 3,
+                        opacity: 0.6,
+                        showscale: false,
+                      },
+                      name: "Points",
+                    },
+                    {
+                      x: [
+                        0,
+                        Math.max(
+                          ...(alignedData?.mag1 || [0]),
+                          ...(alignedData?.mag2Aligned || [0]),
+                        ),
+                      ],
+                      y: [
+                        0,
+                        Math.max(
+                          ...(alignedData?.mag1 || [0]),
+                          ...(alignedData?.mag2Aligned || [0]),
+                        ),
+                      ],
+                      mode: "lines",
+                      line: {
+                        color: "rgba(255,255,255,0.3)",
+                        dash: "dash",
+                        width: 1,
+                      },
+                      name: "y=x",
+                      showlegend: false,
+                    },
+                  ]}
+                  layout={{
+                    ...plotLayoutBase,
+                    title: {
+                      text: "",
+                      font: { color: "#e8edf8", size: 16 },
+                    },
+                    xaxis: {
+                      ...plotLayoutBase.xaxis,
+                      title: "CSV 1 Magnitude (mg)",
+                      type: "linear",
+                      tickformat: undefined,
+                    },
+                    yaxis: {
+                      ...plotLayoutBase.yaxis,
+                      title: "CSV 2 Magnitude (mg)",
+                    },
+                    margin: { l: 60, r: 20, t: 10, b: 50 },
+                    shapes: [],
+                  }}
+                  config={{ displaylogo: false, responsive: true }}
+                  style={{ width: "100%", height: "320px" }}
+                  useResizeHandler
+                  plotly={Plotly}
+                />
               </section>
 
               {/* Graphiques détaillés séparés */}
@@ -2092,6 +3042,28 @@ function App() {
                           />
                           <span style={{ color: "#2bbf6a" }}>gz</span>
                         </label>
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: "4px",
+                            cursor: "pointer",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={visibleGyroTraces.magnitude}
+                            onChange={(e) =>
+                              setVisibleGyroTraces((prev) => ({
+                                ...prev,
+                                magnitude: e.target.checked,
+                              }))
+                            }
+                          />
+                          <span style={{ color: "#ff4757", fontWeight: "600" }}>
+                            magnitude
+                          </span>
+                        </label>
                       </div>
                     </div>
                     <Plot
@@ -2183,6 +3155,28 @@ function App() {
                             }
                           />
                           <span style={{ color: "#2bbf6a" }}>gz</span>
+                        </label>
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: "4px",
+                            cursor: "pointer",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={visibleGyroTraces2.magnitude}
+                            onChange={(e) =>
+                              setVisibleGyroTraces2((prev) => ({
+                                ...prev,
+                                magnitude: e.target.checked,
+                              }))
+                            }
+                          />
+                          <span style={{ color: "#ff4757", fontWeight: "600" }}>
+                            magnitude
+                          </span>
                         </label>
                       </div>
                     </div>
@@ -2384,6 +3378,28 @@ function App() {
                         }
                       />
                       <span style={{ color: "#2bbf6a" }}>gz</span>
+                    </label>
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "4px",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={visibleGyroTraces.magnitude}
+                        onChange={(e) =>
+                          setVisibleGyroTraces((prev) => ({
+                            ...prev,
+                            magnitude: e.target.checked,
+                          }))
+                        }
+                      />
+                      <span style={{ color: "#ff4757", fontWeight: "600" }}>
+                        magnitude
+                      </span>
                     </label>
                   </div>
                 </div>
