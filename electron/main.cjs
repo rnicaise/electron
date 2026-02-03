@@ -175,16 +175,20 @@ ipcMain.handle("fs:toMediaUrl", async (_event, filePath) => {
 
 ipcMain.handle("fs:extractPhase", async (_event, { csvPath, csvPath2, videoPath, phase, csvDataSaddle, csvDataRider }) => {
   try {
-    // Créer le dossier extraction s'il n'existe pas
-    const csvDir = path.dirname(csvPath);
-    const extractionDir = path.join(csvDir, "extraction");
+    // Sauvegarder dans data/sample/ à la racine du projet
+    const projectRoot = app.isPackaged ? path.dirname(app.getPath('exe')) : path.join(__dirname, "..");
+    const extractionDir = path.join(projectRoot, "data", "sample");
     await fsp.mkdir(extractionDir, { recursive: true });
+    console.log("[fs:extractPhase] Extraction vers:", extractionDir);
 
-    // Générer un nom de fichier basé sur la phase avec identification temporelle
-    // Format: phaseType_startTime-endTime (ex: galop_12.50-18.75)
+    // Générer un nom de fichier basé sur la date et la phase
+    // Format: YYYYMMDD_HHMMSS_phaseType_startTime-endTime (ex: 20260203_143052_galop_12_50-18_75)
+    const now = new Date();
+    const dateStr = `${now.getFullYear()}${String(now.getMonth()+1).padStart(2,'0')}${String(now.getDate()).padStart(2,'0')}`;
+    const timeStr = `${String(now.getHours()).padStart(2,'0')}${String(now.getMinutes()).padStart(2,'0')}${String(now.getSeconds()).padStart(2,'0')}`;
     const startStr = phase.start.toFixed(2).replace('.', '_');
     const endStr = phase.end.toFixed(2).replace('.', '_');
-    const baseName = `${phase.phaseType}_${startStr}-${endStr}`;
+    const baseName = `${dateStr}_${timeStr}_${phase.phaseType}_${startStr}-${endStr}`;
 
     // Sauvegarder le CSV selle
     const csvSaddleOutputPath = path.join(extractionDir, `${baseName}_selle.csv`);
@@ -270,13 +274,11 @@ ipcMain.handle("fs:extractPhase", async (_event, { csvPath, csvPath2, videoPath,
   }
 });
 
-// Lister les fichiers extraits pour une source donnée
+// Lister les fichiers extraits depuis data/sample/
 ipcMain.handle("fs:listExtractedFiles", async (_event, csvPath) => {
-  if (!csvPath) return [];
-  
   try {
-    const csvDir = path.dirname(csvPath);
-    const extractionDir = path.join(csvDir, "extraction");
+    const projectRoot = app.isPackaged ? path.dirname(app.getPath('exe')) : path.join(__dirname, "..");
+    const extractionDir = path.join(projectRoot, "data", "sample");
     
     // Vérifier si le dossier existe
     try {
@@ -343,6 +345,109 @@ ipcMain.handle("fs:listExtractedFiles", async (_event, csvPath) => {
     }).filter(e => e.phaseType !== null); // Ne garder que les fichiers valides
   } catch (error) {
     console.error("[fs:listExtractedFiles] error:", error);
+    return [];
+  }
+});
+
+// Lister tous les samples disponibles dans data/sample/
+ipcMain.handle("fs:listSamples", async () => {
+  try {
+    const projectRoot = app.isPackaged ? path.dirname(app.getPath('exe')) : path.join(__dirname, "..");
+    const samplesDir = path.join(projectRoot, "data", "sample");
+    
+    try {
+      await fsp.access(samplesDir);
+    } catch {
+      return [];
+    }
+    
+    const files = await fsp.readdir(samplesDir);
+    
+    // Grouper les fichiers par base name
+    const samples = {};
+    for (const file of files) {
+      const ext = path.extname(file).toLowerCase();
+      let baseName = path.basename(file, ext);
+      
+      const isSaddle = baseName.endsWith('_selle');
+      const isRider = baseName.endsWith('_cavalier');
+      if (isSaddle) baseName = baseName.slice(0, -6);
+      if (isRider) baseName = baseName.slice(0, -9);
+      
+      if (!samples[baseName]) {
+        samples[baseName] = {
+          baseName,
+          csvSaddleFile: null,
+          csvRiderFile: null,
+          videoFile: null,
+        };
+      }
+      
+      const fullPath = path.join(samplesDir, file);
+      if (ext === '.csv') {
+        if (isSaddle) {
+          samples[baseName].csvSaddleFile = fullPath;
+        } else if (isRider) {
+          samples[baseName].csvRiderFile = fullPath;
+        }
+      } else if (['.mp4', '.mov', '.m4v', '.webm'].includes(ext)) {
+        samples[baseName].videoFile = fullPath;
+      }
+    }
+    
+    // Parser les noms pour extraire phaseType et temps, et récupérer la date
+    const results = [];
+    for (const sample of Object.values(samples)) {
+      // Nouveau format: YYYYMMDD_HHMMSS_phaseType_startTime-endTime
+      const matchNew = sample.baseName.match(/^(\d{8})_(\d{6})_([^_]+)_(\d+_\d+)-(\d+_\d+)$/);
+      // Ancien format: phaseType_startTime-endTime
+      const matchOld = sample.baseName.match(/^([^_]+)_(\d+_\d+)-(\d+_\d+)$/);
+      
+      let dateStr = null;
+      let phaseType = null;
+      let startTime = null;
+      let endTime = null;
+      
+      if (matchNew) {
+        // Format: 20260203_143052_galop_12_50-18_75
+        const dateRaw = matchNew[1]; // 20260203
+        const timeRaw = matchNew[2]; // 143052
+        dateStr = `${dateRaw.slice(0,4)}-${dateRaw.slice(4,6)}-${dateRaw.slice(6,8)} ${timeRaw.slice(0,2)}:${timeRaw.slice(2,4)}:${timeRaw.slice(4,6)}`;
+        phaseType = matchNew[3];
+        startTime = parseFloat(matchNew[4].replace('_', '.'));
+        endTime = parseFloat(matchNew[5].replace('_', '.'));
+      } else if (matchOld) {
+        phaseType = matchOld[1];
+        startTime = parseFloat(matchOld[2].replace('_', '.'));
+        endTime = parseFloat(matchOld[3].replace('_', '.'));
+        // Récupérer la date de modification du fichier
+        const refFile = sample.csvSaddleFile || sample.csvRiderFile;
+        if (refFile) {
+          try {
+            const stat = await fsp.stat(refFile);
+            const d = stat.mtime;
+            dateStr = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`;
+          } catch {}
+        }
+      }
+      
+      if (sample.csvSaddleFile || sample.csvRiderFile) {
+        results.push({
+          ...sample,
+          dateStr,
+          phaseType,
+          startTime,
+          endTime,
+          displayName: sample.baseName,
+        });
+      }
+    }
+    
+    // Trier par date décroissante
+    results.sort((a, b) => (b.dateStr || '').localeCompare(a.dateStr || ''));
+    return results;
+  } catch (error) {
+    console.error("[fs:listSamples] error:", error);
     return [];
   }
 });

@@ -1,3 +1,133 @@
+/* Container principal avec onglets */
+.app-container {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  background: var(--bg);
+}
+
+.app-tabs {
+  display: flex;
+  background: rgba(0, 0, 0, 0.4);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.app-tab {
+  padding: 16px 32px;
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  border-bottom: 2px solid transparent;
+}
+
+.app-tab:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--ink);
+}
+
+.app-tab.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  background: rgba(47, 140, 255, 0.08);
+}
+
+.app-tab-content {
+  flex: 1;
+  overflow: auto;
+}
+
+/* Styles pour la comparaison de samples */
+.sample-comparison {
+  padding: 28px;
+  color: var(--ink);
+}
+
+.comparison-header {
+  margin-bottom: 24px;
+}
+
+.comparison-header h1 {
+  margin: 0 0 8px;
+  font-size: 1.8rem;
+  color: var(--ink);
+}
+
+.comparison-header .subtitle {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.comparison-container {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 24px;
+}
+
+.comparison-panel {
+  background: rgba(0, 0, 0, 0.2);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  padding: 20px;
+}
+
+.comparison-panel h2 {
+  margin: 0 0 16px;
+  font-size: 1.1rem;
+  color: var(--ink);
+}
+
+.comparison-panel h3 {
+  margin: 16px 0 8px;
+  font-size: 0.95rem;
+  color: var(--muted);
+}
+
+.sample-select {
+  width: 100%;
+  padding: 10px 12px;
+  background: rgba(0, 0, 0, 0.3);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 4px;
+  color: var(--ink);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.sample-select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.video-section {
+  margin-top: 16px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #000;
+}
+
+.video-section video {
+  display: block;
+  width: 100%;
+}
+
+.plot-section {
+  margin-top: 16px;
+}
+
+.empty-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 300px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
 .app {
   display: flex;
   flex-direction: column;
