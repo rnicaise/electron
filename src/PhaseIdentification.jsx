@@ -2,7 +2,6 @@ import { useMemo, useRef, useState, useEffect } from "react";
 import Plot from "react-plotly.js";
 import Plotly from "plotly.js-dist-min";
 import Papa from "papaparse";
-import freejumpLogo from "./assets/logo.svg";
 import "./App.css";
 
 const formatTime = (seconds) => {
@@ -252,7 +251,7 @@ const computeDTW = (seriesA, seriesB, windowSize = 50) => {
   };
 };
 
-// Filtre passe-bande Butterworth 2ème ordre simplifié
+// Filtre passe-bande Butterworth 2ème ordre simplifié - OPTIMISÉ
 const applyBandpassFilter = (signal, sampleRate, freqMin, freqMax) => {
   if (!signal || !signal.length || !sampleRate || sampleRate <= 0) {
     return signal;
@@ -263,36 +262,178 @@ const applyBandpassFilter = (signal, sampleRate, freqMin, freqMax) => {
     return signal;
   }
 
-  // Filtre passe-haut puis passe-bas (approximation simple)
-  // Pour un vrai filtre Butterworth, il faudrait une bibliothèque de DSP
-  // Ici on utilise une moyenne glissante inversée pour simplifier
-  
+  const n = signal.length;
   const windowSizeHigh = Math.max(1, Math.round(sampleRate / freqMin));
   const windowSizeLow = Math.max(1, Math.round(sampleRate / freqMax));
 
-  // Passe-haut: signal - moyenne glissante (retire les basses fréquences)
-  const highPass = signal.map((val, i) => {
-    const start = Math.max(0, i - Math.floor(windowSizeHigh / 2));
-    const end = Math.min(signal.length, i + Math.ceil(windowSizeHigh / 2));
-    const window = signal.slice(start, end);
-    const mean = window.reduce((sum, v) => sum + v, 0) / window.length;
-    return val - mean;
-  });
+  // Passe-haut optimisé avec somme glissante (O(n) au lieu de O(n²))
+  const highPass = new Array(n);
+  let runningSum = 0;
+  const halfWinHigh = Math.floor(windowSizeHigh / 2);
+  
+  // Initialiser la première fenêtre
+  for (let i = 0; i < Math.min(windowSizeHigh, n); i++) {
+    runningSum += signal[i];
+  }
+  
+  for (let i = 0; i < n; i++) {
+    const start = Math.max(0, i - halfWinHigh);
+    const end = Math.min(n, i + halfWinHigh + 1);
+    const windowLen = end - start;
+    
+    // Ajuster la somme glissante
+    if (i > halfWinHigh) {
+      runningSum -= signal[i - halfWinHigh - 1] || 0;
+    }
+    if (i + halfWinHigh < n) {
+      runningSum += signal[i + halfWinHigh] || 0;
+    }
+    
+    const mean = runningSum / windowLen;
+    highPass[i] = signal[i] - mean;
+  }
 
-  // Passe-bas: moyenne glissante (lisse le signal)
-  const filtered = highPass.map((val, i) => {
-    const start = Math.max(0, i - Math.floor(windowSizeLow / 2));
-    const end = Math.min(highPass.length, i + Math.ceil(windowSizeLow / 2));
-    const window = highPass.slice(start, end);
-    return window.reduce((sum, v) => sum + v, 0) / window.length;
-  });
+  // Passe-bas optimisé avec somme glissante
+  const filtered = new Array(n);
+  runningSum = 0;
+  const halfWinLow = Math.floor(windowSizeLow / 2);
+  
+  // Initialiser la première fenêtre
+  for (let i = 0; i < Math.min(windowSizeLow, n); i++) {
+    runningSum += highPass[i];
+  }
+  
+  for (let i = 0; i < n; i++) {
+    const start = Math.max(0, i - halfWinLow);
+    const end = Math.min(n, i + halfWinLow + 1);
+    const windowLen = end - start;
+    
+    // Ajuster la somme glissante
+    if (i > halfWinLow) {
+      runningSum -= highPass[i - halfWinLow - 1] || 0;
+    }
+    if (i + halfWinLow < n) {
+      runningSum += highPass[i + halfWinLow] || 0;
+    }
+    
+    filtered[i] = runningSum / windowLen;
+  }
 
   return filtered;
 };
 
+// Sous-échantillonnage LTTB (Largest Triangle Three Buckets) - préserve la forme visuelle
+const downsampleLTTB = (times, values, targetPoints = 3000) => {
+  if (!times || !values || times.length <= targetPoints) {
+    return { times, values };
+  }
+
+  const dataLength = times.length;
+  const sampledTimes = [times[0]];
+  const sampledValues = [values[0]];
+
+  const bucketSize = (dataLength - 2) / (targetPoints - 2);
+
+  let a = 0; // Point précédent sélectionné
+
+  for (let i = 0; i < targetPoints - 2; i++) {
+    // Calculer la moyenne du bucket suivant pour le triangle
+    const avgRangeStart = Math.floor((i + 1) * bucketSize) + 1;
+    const avgRangeEnd = Math.min(Math.floor((i + 2) * bucketSize) + 1, dataLength);
+    
+    let avgX = 0;
+    let avgY = 0;
+    let avgCount = avgRangeEnd - avgRangeStart;
+    
+    for (let j = avgRangeStart; j < avgRangeEnd; j++) {
+      avgX += times[j];
+      avgY += values[j];
+    }
+    avgX /= avgCount;
+    avgY /= avgCount;
+
+    // Trouver le point dans le bucket actuel qui forme le plus grand triangle
+    const rangeStart = Math.floor(i * bucketSize) + 1;
+    const rangeEnd = Math.min(Math.floor((i + 1) * bucketSize) + 1, dataLength);
+
+    let maxArea = -1;
+    let maxAreaIndex = rangeStart;
+
+    const pointAX = times[a];
+    const pointAY = values[a];
+
+    for (let j = rangeStart; j < rangeEnd; j++) {
+      // Aire du triangle
+      const area = Math.abs(
+        (pointAX - avgX) * (values[j] - pointAY) -
+        (pointAX - times[j]) * (avgY - pointAY)
+      );
+      if (area > maxArea) {
+        maxArea = area;
+        maxAreaIndex = j;
+      }
+    }
+
+    sampledTimes.push(times[maxAreaIndex]);
+    sampledValues.push(values[maxAreaIndex]);
+    a = maxAreaIndex;
+  }
+
+  // Ajouter le dernier point
+  sampledTimes.push(times[dataLength - 1]);
+  sampledValues.push(values[dataLength - 1]);
+
+  return { times: sampledTimes, values: sampledValues };
+};
+
+const normalizeFieldKey = (value) =>
+  String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, "")
+    .replace(/[^a-z0-9_]/g, "");
+
 const resolveKey = (fields, candidates) => {
   if (!fields) return null;
-  return candidates.find((key) => fields.includes(key)) || null;
+  const directMatch = candidates.find((key) => fields.includes(key));
+  if (directMatch) return directMatch;
+  const normalizedFields = fields.map((field) => ({
+    raw: field,
+    norm: normalizeFieldKey(field),
+  }));
+  const normalizedCandidates = candidates.map((key) => normalizeFieldKey(key));
+  const match = normalizedFields.find((field) =>
+    normalizedCandidates.includes(field.norm),
+  );
+  return match ? match.raw : null;
+};
+
+const toNumber = (value) => {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  const cleaned = String(value).trim().replace(/\s+/g, "").replace(",", ".");
+  const num = Number(cleaned);
+  return Number.isNaN(num) ? null : num;
+};
+
+const parseTimeToMs = (value) => {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value * 1000 : null;
+  const text = String(value).trim();
+  if (!text) return null;
+  const numeric = Number(text.replace(",", "."));
+  if (!Number.isNaN(numeric)) return numeric * 1000;
+  if (!text.includes(":")) return null;
+  const parts = text.split(":");
+  if (parts.length < 2 || parts.length > 3) return null;
+  const secondsText = parts.pop();
+  const minutesText = parts.pop();
+  const hoursText = parts.length ? parts.pop() : "0";
+  const seconds = Number(String(secondsText).replace(",", "."));
+  const minutes = Number(minutesText);
+  const hours = Number(hoursText);
+  if ([seconds, minutes, hours].some((v) => Number.isNaN(v))) return null;
+  return (hours * 3600 + minutes * 60 + seconds) * 1000;
 };
 
 const parseDateTimeMs = (dateText, timeText) => {
@@ -389,50 +530,167 @@ const parseCsv = (text) => {
   const parsed = Papa.parse(text, {
     header: true,
     skipEmptyLines: true,
+    dynamicTyping: false,
   });
 
   const fields = parsed.meta.fields || [];
-  const timestampKey = resolveKey(fields, ["timestamp_ms", "timestamp"]);
+  console.log("[parseCsv] Fields détectés:", fields);
+  console.log("[parseCsv] Première ligne de données:", parsed.data[0]);
+  
+  const timestampMsKey = resolveKey(fields, [
+    "timestamp_ms",
+    "timestamp(ms)",
+    "timestamp[ms]",
+    "ts_ms",
+    "time_ms",
+  ]);
+  const timestampKey = resolveKey(fields, ["timestamp"]);
+  const timestampSKey = resolveKey(fields, [
+    "timestamp_s",
+    "timestamp(s)",
+    "timestamp[sec]",
+    "time_s",
+    "time(s)",
+    "time_sec",
+    "elapsed_time",
+    "elapsedtime",
+    "seconds",
+    "sec",
+    "s",
+    "time",
+    "t",
+  ]);
   const dateKey = resolveKey(fields, ["dd/mm/yyyy", "date"]);
   const timeKey = resolveKey(fields, ["hh:mm:ss.ms", "time"]);
 
-  const accXKey = resolveKey(fields, ["acc_x_mg", "IMU accX[mg]", "accX[mg]"]);
-  const accYKey = resolveKey(fields, ["acc_y_mg", "IMU accY[mg]", "accY[mg]"]);
-  const accZKey = resolveKey(fields, ["acc_z_mg", "accZ[mg]"]);
+  const accXKey = resolveKey(fields, [
+    "acc_x_mg",
+    "IMU accX[mg]",
+    "accX[mg]",
+    "accx",
+    "acc_x",
+    "accxmg",
+    "accx(g)",
+    "accx[g]",
+    "ax",
+  ]);
+  const accYKey = resolveKey(fields, [
+    "acc_y_mg",
+    "IMU accY[mg]",
+    "accY[mg]",
+    "accy",
+    "acc_y",
+    "accymg",
+    "accy(g)",
+    "accy[g]",
+    "ay",
+  ]);
+  const accZKey = resolveKey(fields, [
+    "acc_z_mg",
+    "accZ[mg]",
+    "accz",
+    "acc_z",
+    "acczmg",
+    "accz(g)",
+    "accz[g]",
+    "az",
+  ]);
 
-  const gyroXKey = resolveKey(fields, ["gyro_x_mdps", "gyroX[mdps]"]);
-  const gyroYKey = resolveKey(fields, ["gyro_y_mdps", "gyroY[mdps]"]);
-  const gyroZKey = resolveKey(fields, ["gyro_z_mdps", "gyroZ[mdps]"]);
+  const gyroXKey = resolveKey(fields, [
+    "gyro_x_mdps",
+    "gyroX[mdps]",
+    "gyrox",
+    "gyro_x",
+    "gyroxmdps",
+    "gyrox(dps)",
+    "gyrox[dps]",
+    "gx",
+  ]);
+  const gyroYKey = resolveKey(fields, [
+    "gyro_y_mdps",
+    "gyroY[mdps]",
+    "gyroy",
+    "gyro_y",
+    "gyroymdps",
+    "gyroy(dps)",
+    "gyroy[dps]",
+    "gy",
+  ]);
+  const gyroZKey = resolveKey(fields, [
+    "gyro_z_mdps",
+    "gyroZ[mdps]",
+    "gyroz",
+    "gyro_z",
+    "gyrozmdps",
+    "gyroz(dps)",
+    "gyroz[dps]",
+    "gz",
+  ]);
+
+  console.log("[parseCsv] Clés trouvées:", {
+    timestampMsKey, timestampKey, timestampSKey, dateKey, timeKey,
+    accXKey, accYKey, accZKey, gyroXKey, gyroYKey, gyroZKey
+  });
 
   const dataPoints = [];
+  let usesAbsoluteTime = false;
+  let usesSecondsTime = false;  // Pour les fichiers avec time_s
 
   parsed.data.forEach((row) => {
     let timeMs = null;
-    if (
-      timestampKey &&
-      row[timestampKey] !== undefined &&
-      row[timestampKey] !== ""
-    ) {
-      const ts = Number(row[timestampKey]);
-      if (!Number.isNaN(ts)) {
+
+    if (timestampMsKey) {
+      const ts = toNumber(row[timestampMsKey]);
+      if (ts !== null) {
         timeMs = ts;
+        usesAbsoluteTime = true;
+      }
+    }
+
+    if (timeMs === null && timestampKey) {
+      const ts = toNumber(row[timestampKey]);
+      if (ts !== null) {
+        if (ts >= 1e10) {
+          timeMs = ts;
+          usesAbsoluteTime = true;
+        } else if (ts >= 1e9) {
+          timeMs = ts * 1000;
+          usesAbsoluteTime = true;
+        } else {
+          timeMs = ts * 1000;
+        }
+      }
+    }
+
+    if (timeMs === null && timestampSKey) {
+      const ts = toNumber(row[timestampSKey]);
+      if (ts !== null) {
+        timeMs = ts * 1000;
+        usesSecondsTime = true;  // Fichier avec temps en secondes (format numérique)
       }
     }
 
     if (timeMs === null && dateKey && timeKey) {
       timeMs = parseDateTimeMs(row[dateKey], row[timeKey]);
+      if (timeMs !== null) {
+        usesAbsoluteTime = true;
+      }
+    }
+
+    if (timeMs === null && timeKey && !dateKey) {
+      timeMs = parseTimeToMs(row[timeKey]);
     }
 
     if (timeMs === null) return;
 
     dataPoints.push({
       timeMs,
-      accX: accXKey ? Number(row[accXKey]) : null,
-      accY: accYKey ? Number(row[accYKey]) : null,
-      accZ: accZKey ? Number(row[accZKey]) : null,
-      gyroX: gyroXKey ? Number(row[gyroXKey]) : null,
-      gyroY: gyroYKey ? Number(row[gyroYKey]) : null,
-      gyroZ: gyroZKey ? Number(row[gyroZKey]) : null,
+      accX: accXKey ? toNumber(row[accXKey]) : null,
+      accY: accYKey ? toNumber(row[accYKey]) : null,
+      accZ: accZKey ? toNumber(row[accZKey]) : null,
+      gyroX: gyroXKey ? toNumber(row[gyroXKey]) : null,
+      gyroY: gyroYKey ? toNumber(row[gyroYKey]) : null,
+      gyroZ: gyroZKey ? toNumber(row[gyroZKey]) : null,
     });
   });
 
@@ -442,7 +700,7 @@ const parseCsv = (text) => {
 
   dataPoints.sort((a, b) => a.timeMs - b.timeMs);
 
-  const rawTimes = dataPoints.map((d) => d.timeMs);
+  const rawTimesMs = dataPoints.map((d) => d.timeMs);
   const accX = dataPoints.map((d) => d.accX);
   const accY = dataPoints.map((d) => d.accY);
   const accZ = dataPoints.map((d) => d.accZ);
@@ -450,8 +708,13 @@ const parseCsv = (text) => {
   const gyroY = dataPoints.map((d) => d.gyroY);
   const gyroZ = dataPoints.map((d) => d.gyroZ);
 
-  const t0 = rawTimes[0];
-  const times = rawTimes.map((t) => (t - t0) / 1000);
+  // Détecter si on doit utiliser un axe numérique (HSD ou temps en secondes)
+  // Cela inclut les fichiers HSD avec timestamp_ms ET les fichiers exportés avec time_s
+  const isHsdFormat = usesAbsoluteTime || usesSecondsTime;
+
+  // Pour la rétrocompatibilité, on garde times en secondes relatives
+  const t0 = rawTimesMs[0];
+  const times = rawTimesMs.map((t) => (t - t0) / 1000);
 
   const diffs = times
     .slice(1)
@@ -475,6 +738,9 @@ const parseCsv = (text) => {
     gyroY,
     gyroZ,
     sampleRate,
+    // Pour les fichiers HSD : conserver les timestamps bruts en ms pour synchronisation
+    rawTimesMs: isHsdFormat ? rawTimesMs : null,
+    isHsdFormat,
   };
 };
 
@@ -944,6 +1210,12 @@ function PhaseIdentification() {
     magnitude: true,
   });
   const [mediaPanelTab, setMediaPanelTab] = useState("sync");
+  const [selleGraphMode, setSelleGraphMode] = useState("acc");
+  const [cavalierGraphMode, setCavalierGraphMode] = useState("acc");
+
+  // État de chargement pour les gros fichiers
+  const [isLoading, setIsLoading] = useState(false);
+  const [loadingMessage, setLoadingMessage] = useState("");
 
   // États pour le filtre passe-bande
   const [bandpassEnabled, setBandpassEnabled] = useState(false);
@@ -971,10 +1243,27 @@ function PhaseIdentification() {
     loadExtractedFiles();
   }, [csvPath]);
 
+  // Pour les fichiers HSD, calculer le t0 commun (minimum des deux premiers timestamps)
+  const hsdT0 = useMemo(() => {
+    const t0s = [];
+    if (series?.isHsdFormat && series.rawTimesMs?.length) {
+      t0s.push(series.rawTimesMs[0]);
+    }
+    if (series2?.isHsdFormat && series2.rawTimesMs?.length) {
+      t0s.push(series2.rawTimesMs[0]);
+    }
+    return t0s.length ? Math.min(...t0s) : null;
+  }, [series, series2]);
+
   const timesDate = useMemo(() => {
     if (!series) return [];
-    return series.times.map((t) => new Date(t * 1000));
-  }, [series]);
+    // Pour les fichiers HSD, utiliser les timestamps bruts - t0 commun (en secondes)
+    if (series.isHsdFormat && series.rawTimesMs && hsdT0 !== null) {
+      return series.rawTimesMs.map((t) => (t - hsdT0) / 1000);
+    }
+    // Fallback pour les fichiers non-HSD
+    return series.times;
+  }, [series, hsdT0]);
 
   const filteredMagnitude1 = useMemo(() => {
     if (!series) return [];
@@ -984,14 +1273,31 @@ function PhaseIdentification() {
 
   const timesDate2 = useMemo(() => {
     if (!series2) return [];
-    return series2.times.map((t) => new Date((t + csv2Offset) * 1000));
-  }, [series2, csv2Offset]);
+    // Pour les fichiers HSD, utiliser les timestamps bruts - t0 commun (en secondes) + offset
+    if (series2.isHsdFormat && series2.rawTimesMs && hsdT0 !== null) {
+      return series2.rawTimesMs.map((t) => (t - hsdT0) / 1000 + csv2Offset);
+    }
+    // Fallback pour les fichiers non-HSD
+    return series2.times.map((t) => t + csv2Offset);
+  }, [series2, hsdT0, csv2Offset]);
 
   const filteredMagnitude2 = useMemo(() => {
     if (!series2) return [];
     if (!bandpassEnabled) return series2.magnitude;
     return applyBandpassFilter(series2.magnitude, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax);
   }, [series2, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
+
+  // Données brutes pour le graphique de comparaison
+  const comparisonPlotData = useMemo(() => {
+    if (!series) return { times1: [], mag1: [], times2: [], mag2: [] };
+    
+    return {
+      times1: timesDate,
+      mag1: filteredMagnitude1,
+      times2: series2 && timesDate2.length > 0 ? timesDate2 : [],
+      mag2: series2 && timesDate2.length > 0 ? filteredMagnitude2 : [],
+    };
+  }, [series, series2, timesDate, timesDate2, filteredMagnitude1, filteredMagnitude2]);
 
   const duration = useMemo(() => {
     if (!series) return 0;
@@ -1063,21 +1369,34 @@ function PhaseIdentification() {
 
     try {
       // Extraire les données du CSV selle
-      const startIdxSaddle = series.times.findIndex(t => t >= phase.start);
-      const endIdxSaddle = series.times.findIndex(t => t >= phase.end);
+      // On cherche dans timesDate car les phases sont définies dans ce repère (axe X des graphiques)
+      const startIdxSaddle = timesDate.findIndex(t => {
+        const val = t instanceof Date ? t.getTime() / 1000 : t;
+        return val >= phase.start;
+      });
+      const endIdxSaddle = timesDate.findIndex(t => {
+        const val = t instanceof Date ? t.getTime() / 1000 : t;
+        return val >= phase.end;
+      });
       
       if (startIdxSaddle === -1 || endIdxSaddle === -1) {
         alert("Impossible de trouver les données selle pour cette phase.");
         return;
       }
 
-      const headersSaddle = ["time", "accX", "accY", "accZ"];
-      if (series.gyroX) headersSaddle.push("gyroX", "gyroY", "gyroZ");
+      const headersSaddle = ["time_s", "accX[mg]", "accY[mg]", "accZ[mg]"];
+      if (series.gyroX) headersSaddle.push("gyroX[mdps]", "gyroY[mdps]", "gyroZ[mdps]");
+
+      // Temps de référence : début de la fenêtre selle pour que l'extrait commence à 0
+      const t0Export = timesDate[startIdxSaddle] instanceof Date
+        ? timesDate[startIdxSaddle].getTime() / 1000
+        : timesDate[startIdxSaddle];
 
       const rowsSaddle = [headersSaddle.join(",")];
       for (let i = startIdxSaddle; i <= endIdxSaddle; i++) {
+        const tVal = timesDate[i] instanceof Date ? timesDate[i].getTime() / 1000 : timesDate[i];
         const row = [
-          series.times[i],
+          (tVal - t0Export).toFixed(3),
           series.accX?.[i] ?? "",
           series.accY?.[i] ?? "",
           series.accZ?.[i] ?? "",
@@ -1093,24 +1412,31 @@ function PhaseIdentification() {
       }
       const csvDataSaddle = rowsSaddle.join("\n");
 
-      // Extraire les données du CSV cavalier (avec offset)
-      const phase2Start = phase.start - csv2Offset;
-      const phase2End = phase.end - csv2Offset;
-      const startIdxRider = series2.times.findIndex(t => t >= phase2Start);
-      const endIdxRider = series2.times.findIndex(t => t >= phase2End);
+      // Extraire les données du CSV cavalier
+      // timesDate2 inclut déjà csv2Offset, donc on cherche directement phase.start/end
+      const startIdxRider = timesDate2.findIndex(t => {
+        const val = t instanceof Date ? t.getTime() / 1000 : t;
+        return val >= phase.start;
+      });
+      const endIdxRider = timesDate2.findIndex(t => {
+        const val = t instanceof Date ? t.getTime() / 1000 : t;
+        return val >= phase.end;
+      });
       
       if (startIdxRider === -1 || endIdxRider === -1) {
         alert("Impossible de trouver les données cavalier pour cette phase.");
         return;
       }
 
-      const headersRider = ["time", "accX", "accY", "accZ"];
-      if (series2.gyroX) headersRider.push("gyroX", "gyroY", "gyroZ");
+      const headersRider = ["time_s", "accX[mg]", "accY[mg]", "accZ[mg]"];
+      if (series2.gyroX) headersRider.push("gyroX[mdps]", "gyroY[mdps]", "gyroZ[mdps]");
 
+      // Même t0 que la selle pour garder la synchronisation
       const rowsRider = [headersRider.join(",")];
       for (let i = startIdxRider; i <= endIdxRider; i++) {
+        const tVal = timesDate2[i] instanceof Date ? timesDate2[i].getTime() / 1000 : timesDate2[i];
         const row = [
-          series2.times[i],
+          (tVal - t0Export).toFixed(3),  // Même référence que la selle = synchronisé
           series2.accX?.[i] ?? "",
           series2.accY?.[i] ?? "",
           series2.accZ?.[i] ?? "",
@@ -1269,35 +1595,63 @@ function PhaseIdentification() {
     setError("");
     const filePath = await window.electronAPI?.openCsv();
     if (!filePath) return;
-    const text = await window.electronAPI.readFile(filePath);
-    const parsed = parseCsv(text);
-    if (!parsed) {
-      setError("Impossible de parser le CSV. Vérifie le format.");
-      return;
-    }
-    setCsvPath(filePath);
-    setSeries(parsed);
-    setCurrentTime(0);
-    clearPhaseDraft();
-    setPhaseType(DEFAULT_PHASE);
-    if (videoRef.current) {
-      videoRef.current.currentTime = 0;
-    }
+    
+    setIsLoading(true);
+    setLoadingMessage("Lecture du fichier CSV...");
+    
+    try {
+      const text = await window.electronAPI.readFile(filePath);
+      
+      setLoadingMessage("Analyse des données...");
+      // Permettre à l'UI de se mettre à jour avant le parsing lourd
+      await new Promise(resolve => setTimeout(resolve, 50));
+      
+      const parsed = parseCsv(text);
+      if (!parsed) {
+        setError("Impossible de parser le CSV. Vérifie le format.");
+        setIsLoading(false);
+        return;
+      }
+      
+      const rowCount = parsed.times?.length || 0;
+      setLoadingMessage(`Traitement de ${rowCount.toLocaleString()} échantillons...`);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      
+      setCsvPath(filePath);
+      setSeries(parsed);
+      setCurrentTime(0);
+      clearPhaseDraft();
+      setPhaseType(DEFAULT_PHASE);
+      if (videoRef.current) {
+        videoRef.current.currentTime = 0;
+      }
 
-    // Charger les annotations et l'offset associés
-    const savedData = await readSyncEntry(filePath);
-    if (savedData?.annotations && Array.isArray(savedData.annotations)) {
-      setAnnotations(normalizePhases(savedData.annotations));
-      setVideoOffset(
-        typeof savedData.offset === "number" ? savedData.offset : 0,
-      );
-    } else if (Array.isArray(savedData)) {
-      // Ancien format (compatibilité)
-      setAnnotations(normalizePhases(savedData));
-      setVideoOffset(0);
-    } else {
-      setAnnotations([]);
-      setVideoOffset(0);
+      // Charger les annotations et l'offset associés
+      const savedData = await readSyncEntry(filePath);
+      if (savedData?.annotations && Array.isArray(savedData.annotations)) {
+        setAnnotations(normalizePhases(savedData.annotations));
+        setVideoOffset(
+          typeof savedData.offset === "number" ? savedData.offset : 0,
+        );
+      } else if (Array.isArray(savedData)) {
+        // Ancien format (compatibilité)
+        setAnnotations(normalizePhases(savedData));
+        setVideoOffset(0);
+      } else {
+        setAnnotations([]);
+        setVideoOffset(0);
+      }
+
+      // Pour les fichiers HSD, les timestamps bruts (rawTimesMs) sont utilisés directement
+      // comme abscisse commune, donc pas besoin d'offset manuel
+      if (parsed.isHsdFormat) {
+        console.log(`Format HSD détecté (selle): timestamps ${parsed.rawTimesMs[0]} - ${parsed.rawTimesMs[parsed.rawTimesMs.length - 1]} ms`);
+      }
+    } catch (err) {
+      setError(`Erreur lors du chargement: ${err.message}`);
+    } finally {
+      setIsLoading(false);
+      setLoadingMessage("");
     }
   };
 
@@ -1305,34 +1659,61 @@ function PhaseIdentification() {
     setError("");
     const filePath = await window.electronAPI?.openCsv();
     if (!filePath) return;
-    const text = await window.electronAPI.readFile(filePath);
-    const parsed = parseCsv(text);
-    if (!parsed) {
-      setError("Impossible de parser le CSV cavalier. Vérifie le format.");
-      return;
-    }
-    setCsvPath2(filePath);
-    setSeries2(parsed);
+    
+    setIsLoading(true);
+    setLoadingMessage("Lecture du fichier CSV cavalier...");
+    
+    try {
+      const text = await window.electronAPI.readFile(filePath);
+      
+      setLoadingMessage("Analyse des données cavalier...");
+      await new Promise(resolve => setTimeout(resolve, 50));
+      
+      const parsed = parseCsv(text);
+      if (!parsed) {
+        setError("Impossible de parser le CSV cavalier. Vérifie le format.");
+        setIsLoading(false);
+        return;
+      }
+      
+      const rowCount = parsed.times?.length || 0;
+      setLoadingMessage(`Traitement de ${rowCount.toLocaleString()} échantillons...`);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      
+      setCsvPath2(filePath);
+      setSeries2(parsed);
 
-    // Charger les annotations et les offsets associés
-    const savedData = await readSyncEntry(filePath);
-    if (savedData?.annotations && Array.isArray(savedData.annotations)) {
-      setAnnotations2(normalizePhases(savedData.annotations));
-      setVideoOffset2(
-        typeof savedData.offset === "number" ? savedData.offset : 0,
-      );
-      setCsv2Offset(
-        typeof savedData.csv2Offset === "number" ? savedData.csv2Offset : 0,
-      );
-    } else if (Array.isArray(savedData)) {
-      // Ancien format (compatibilité)
-      setAnnotations2(normalizePhases(savedData));
-      setVideoOffset2(0);
-      setCsv2Offset(0);
-    } else {
-      setAnnotations2([]);
-      setVideoOffset2(0);
-      setCsv2Offset(0);
+      // Charger les annotations et les offsets associés
+      const savedData = await readSyncEntry(filePath);
+      if (savedData?.annotations && Array.isArray(savedData.annotations)) {
+        setAnnotations2(normalizePhases(savedData.annotations));
+        setVideoOffset2(
+          typeof savedData.offset === "number" ? savedData.offset : 0,
+        );
+        setCsv2Offset(
+          typeof savedData.csv2Offset === "number" ? savedData.csv2Offset : 0,
+        );
+      } else if (Array.isArray(savedData)) {
+        // Ancien format (compatibilité)
+        setAnnotations2(normalizePhases(savedData));
+        setVideoOffset2(0);
+        setCsv2Offset(0);
+      } else {
+        setAnnotations2([]);
+        setVideoOffset2(0);
+        setCsv2Offset(0);
+      }
+
+      // Pour les fichiers HSD, les timestamps bruts (rawTimesMs) sont utilisés directement
+      // comme abscisse commune, donc pas besoin d'offset manuel
+      if (parsed.isHsdFormat) {
+        console.log(`Format HSD détecté (vest): timestamps ${parsed.rawTimesMs[0]} - ${parsed.rawTimesMs[parsed.rawTimesMs.length - 1]} ms`);
+      }
+    } catch (err) {
+      setError(`Erreur lors du chargement: ${err.message}`);
+    } finally {
+      setIsLoading(false);
+      setLoadingMessage("");
     }
   };
 
@@ -1441,93 +1822,35 @@ function PhaseIdentification() {
     if (!series) return [];
     const traces = [];
 
-    // Appliquer le filtre si activé
-    const accXData = bandpassEnabled ? applyBandpassFilter(series.accX, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series.accX;
-    const accYData = bandpassEnabled ? applyBandpassFilter(series.accY, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series.accY;
-    const accZData = bandpassEnabled ? applyBandpassFilter(series.accZ, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series.accZ;
-    const magnitudeData = bandpassEnabled ? applyBandpassFilter(series.magnitude, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series.magnitude;
-
     if (visibleAccTraces.ax) {
-      traces.push({
-        x: timesDate,
-        y: accXData,
-        name: "ax",
-        mode: "lines",
-        line: { color: "#2f8cff", width: 1 },
-      });
+      traces.push({ x: timesDate, y: series.accX, name: "ax", mode: "lines", line: { color: "#2f8cff", width: 1 } });
     }
-
     if (visibleAccTraces.ay) {
-      traces.push({
-        x: timesDate,
-        y: accYData,
-        name: "ay",
-        mode: "lines",
-        line: { color: "#00c2b2", width: 1 },
-      });
+      traces.push({ x: timesDate, y: series.accY, name: "ay", mode: "lines", line: { color: "#00c2b2", width: 1 } });
     }
-
     if (visibleAccTraces.az) {
-      traces.push({
-        x: timesDate,
-        y: accZData,
-        name: "az",
-        mode: "lines",
-        line: { color: "#f5b73b", width: 1 },
-      });
+      traces.push({ x: timesDate, y: series.accZ, name: "az", mode: "lines", line: { color: "#f5b73b", width: 1 } });
     }
-
     if (visibleAccTraces.magnitude) {
-      traces.push({
-        x: timesDate,
-        y: magnitudeData,
-        name: "magnitude",
-        mode: "lines",
-        line: { color: "#ff4757", width: 1 },
-      });
+      traces.push({ x: timesDate, y: series.magnitude, name: "magnitude", mode: "lines", line: { color: "#ff4757", width: 1 } });
     }
 
     return traces;
-  }, [series, timesDate, visibleAccTraces, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
+  }, [series, timesDate, visibleAccTraces]);
 
   // Données pour le graphique acc du CSV 2
   const accPlotData2 = useMemo(() => {
     if (!series2) return [];
     const traces = [];
 
-    // Appliquer le filtre si activé
-    const accXData = bandpassEnabled ? applyBandpassFilter(series2.accX, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series2.accX;
-    const accYData = bandpassEnabled ? applyBandpassFilter(series2.accY, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series2.accY;
-    const accZData = bandpassEnabled ? applyBandpassFilter(series2.accZ, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series2.accZ;
-
     if (visibleAccTraces2.ax) {
-      traces.push({
-        x: timesDate2,
-        y: accXData,
-        name: "ax",
-        mode: "lines",
-        line: { color: "#fc5b3f", width: 1 },
-      });
+      traces.push({ x: timesDate2, y: series2.accX, name: "ax", mode: "lines", line: { color: "#fc5b3f", width: 1 } });
     }
-
     if (visibleAccTraces2.ay) {
-      traces.push({
-        x: timesDate2,
-        y: accYData,
-        name: "ay",
-        mode: "lines",
-        line: { color: "#8c7bff", width: 1 },
-      });
+      traces.push({ x: timesDate2, y: series2.accY, name: "ay", mode: "lines", line: { color: "#8c7bff", width: 1 } });
     }
-
     if (visibleAccTraces2.az) {
-      traces.push({
-        x: timesDate2,
-        y: accZData,
-        name: "az",
-        mode: "lines",
-        line: { color: "#2bbf6a", width: 1 },
-      });
+      traces.push({ x: timesDate2, y: series2.accZ, name: "az", mode: "lines", line: { color: "#2bbf6a", width: 1 } });
     }
 
     if (visibleAccTraces2.magnitude) {
@@ -1536,135 +1859,62 @@ function PhaseIdentification() {
         const az = series2.accZ[i];
         return Math.sqrt(ax * ax + ay * ay + az * az);
       });
-      const magnitudeData = bandpassEnabled ? applyBandpassFilter(magnitude, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : magnitude;
-      traces.push({
-        x: timesDate2,
-        y: magnitudeData,
-        name: "magnitude",
-        mode: "lines",
-        line: { color: "#ff4757", width: 1 },
-      });
+      traces.push({ x: timesDate2, y: magnitude, name: "magnitude", mode: "lines", line: { color: "#ff4757", width: 1 } });
     }
 
     return traces;
-  }, [series2, timesDate2, visibleAccTraces2, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
+  }, [series2, timesDate2, visibleAccTraces2]);
 
   const gyroPlotData = useMemo(() => {
     if (!series) return [];
     const traces = [];
 
-    // Appliquer le filtre si activé
-    const gyroXData = bandpassEnabled ? applyBandpassFilter(series.gyroX, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series.gyroX;
-    const gyroYData = bandpassEnabled ? applyBandpassFilter(series.gyroY, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series.gyroY;
-    const gyroZData = bandpassEnabled ? applyBandpassFilter(series.gyroZ, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series.gyroZ;
-
     if (visibleGyroTraces.gx) {
-      traces.push({
-        x: timesDate,
-        y: gyroXData,
-        name: "gx",
-        mode: "lines",
-        line: { color: "#fc5b3f", width: 1 },
-      });
+      traces.push({ x: timesDate, y: series.gyroX, name: "gx", mode: "lines", line: { color: "#fc5b3f", width: 1 } });
     }
-
     if (visibleGyroTraces.gy) {
-      traces.push({
-        x: timesDate,
-        y: gyroYData,
-        name: "gy",
-        mode: "lines",
-        line: { color: "#8c7bff", width: 1 },
-      });
+      traces.push({ x: timesDate, y: series.gyroY, name: "gy", mode: "lines", line: { color: "#8c7bff", width: 1 } });
     }
-
     if (visibleGyroTraces.gz) {
-      traces.push({
-        x: timesDate,
-        y: gyroZData,
-        name: "gz",
-        mode: "lines",
-        line: { color: "#2bbf6a", width: 1 },
-      });
+      traces.push({ x: timesDate, y: series.gyroZ, name: "gz", mode: "lines", line: { color: "#2bbf6a", width: 1 } });
     }
-
     if (visibleGyroTraces.magnitude) {
       const magnitude = series.gyroX.map((gx, i) => {
         const gy = series.gyroY[i];
         const gz = series.gyroZ[i];
         return Math.sqrt(gx * gx + gy * gy + gz * gz);
       });
-      const magnitudeData = bandpassEnabled ? applyBandpassFilter(magnitude, series.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : magnitude;
-      traces.push({
-        x: timesDate,
-        y: magnitudeData,
-        name: "magnitude",
-        mode: "lines",
-        line: { color: "#ff4757", width: 1 },
-      });
+      traces.push({ x: timesDate, y: magnitude, name: "magnitude", mode: "lines", line: { color: "#ff4757", width: 1 } });
     }
 
     return traces;
-  }, [series, timesDate, visibleGyroTraces, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
+  }, [series, timesDate, visibleGyroTraces]);
 
   // Données pour le graphique gyro du CSV 2
   const gyroPlotData2 = useMemo(() => {
     if (!series2) return [];
     const traces = [];
 
-    // Appliquer le filtre si activé
-    const gyroXData = bandpassEnabled ? applyBandpassFilter(series2.gyroX, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series2.gyroX;
-    const gyroYData = bandpassEnabled ? applyBandpassFilter(series2.gyroY, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series2.gyroY;
-    const gyroZData = bandpassEnabled ? applyBandpassFilter(series2.gyroZ, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : series2.gyroZ;
-
     if (visibleGyroTraces2.gx) {
-      traces.push({
-        x: timesDate2,
-        y: gyroXData,
-        name: "gx",
-        mode: "lines",
-        line: { color: "#fc5b3f", width: 1 },
-      });
+      traces.push({ x: timesDate2, y: series2.gyroX, name: "gx", mode: "lines", line: { color: "#fc5b3f", width: 1 } });
     }
-
     if (visibleGyroTraces2.gy) {
-      traces.push({
-        x: timesDate2,
-        y: gyroYData,
-        name: "gy",
-        mode: "lines",
-        line: { color: "#8c7bff", width: 1 },
-      });
+      traces.push({ x: timesDate2, y: series2.gyroY, name: "gy", mode: "lines", line: { color: "#8c7bff", width: 1 } });
     }
-
     if (visibleGyroTraces2.gz) {
-      traces.push({
-        x: timesDate2,
-        y: gyroZData,
-        name: "gz",
-        mode: "lines",
-        line: { color: "#2bbf6a", width: 1 },
-      });
+      traces.push({ x: timesDate2, y: series2.gyroZ, name: "gz", mode: "lines", line: { color: "#2bbf6a", width: 1 } });
     }
-
     if (visibleGyroTraces2.magnitude) {
       const magnitude = series2.gyroX.map((gx, i) => {
         const gy = series2.gyroY[i];
         const gz = series2.gyroZ[i];
         return Math.sqrt(gx * gx + gy * gy + gz * gz);
       });
-      const magnitudeData = bandpassEnabled ? applyBandpassFilter(magnitude, series2.sampleRate || 100, bandpassFreqMin, bandpassFreqMax) : magnitude;
-      traces.push({
-        x: timesDate2,
-        y: magnitudeData,
-        name: "magnitude",
-        mode: "lines",
-        line: { color: "#ff4757", width: 1 },
-      });
+      traces.push({ x: timesDate2, y: magnitude, name: "magnitude", mode: "lines", line: { color: "#ff4757", width: 1 } });
     }
 
     return traces;
-  }, [series2, timesDate2, visibleGyroTraces2, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
+  }, [series2, timesDate2, visibleGyroTraces2]);
 
   // Données alignées pour la comparaison (optimisé)
   const alignedData = useMemo(() => {
@@ -1718,6 +1968,12 @@ function PhaseIdentification() {
     return { mag1, mag2Aligned, timesAligned };
   }, [series, series2, csv2Offset, filteredMagnitude1, filteredMagnitude2]);
 
+  // Corrélation globale entre les deux séries (calcul léger)
+  const globalCorrelation = useMemo(() => {
+    if (!alignedData || alignedData.mag1.length < 10) return null;
+    return correlationCoefficient(alignedData.mag1, alignedData.mag2Aligned);
+  }, [alignedData]);
+
   // Données de différence (optimisé)
   const differenceData = useMemo(() => {
     if (!alignedData || !series) return [];
@@ -1727,8 +1983,13 @@ function PhaseIdentification() {
     );
   }, [alignedData, series]);
 
-  // Calcul du DTW glissant sur toute la durée
+  // Calcul du DTW glissant sur toute la durée - DÉSACTIVÉ pour les performances
+  // TODO: Réactiver avec Web Worker pour les calculs lourds
   const dtwOverTime = useMemo(() => {
+    // Désactivé temporairement pour éviter le blocage avec les gros fichiers
+    return null;
+    
+    /* Code original commenté pour référence future
     if (!series || !series2 || !filteredMagnitude1 || !filteredMagnitude2) return null;
 
     const windowDuration = 2; // Fenêtre de 2 secondes
@@ -1773,10 +2034,14 @@ function PhaseIdentification() {
     }
 
     return { times, distances, correlations };
-  }, [series, series2, csv2Offset, filteredMagnitude1, filteredMagnitude2, bandpassEnabled, bandpassFreqMin, bandpassFreqMax]);
+    */
+  }, [series, series2]);
+
+  const isHsdFormat = series?.isHsdFormat || series2?.isHsdFormat;
 
   const markerShape = useMemo(() => {
-    const markerX = new Date(currentTime * 1000);
+    // Pour HSD, utiliser le temps en secondes directement; sinon utiliser Date
+    const markerX = isHsdFormat ? currentTime : new Date(currentTime * 1000);
     return {
       type: "line",
       x0: markerX,
@@ -1784,9 +2049,9 @@ function PhaseIdentification() {
       y0: 0,
       y1: 1,
       yref: "paper",
-      line: { color: "#ff4d4f", width: 1.5, dash: "dot" },
+      line: { color: "#ff4d4f", width: 2, dash: "solid" },
     };
-  }, [currentTime]);
+  }, [currentTime, isHsdFormat]);
 
   const intervalPhases = useMemo(() => {
     return annotations.filter(
@@ -1801,8 +2066,8 @@ function PhaseIdentification() {
     return intervalPhases.map((phase) => ({
       type: "rect",
       xref: "x",
-      x0: new Date(phase.start * 1000),
-      x1: new Date(phase.end * 1000),
+      x0: isHsdFormat ? phase.start : new Date(phase.start * 1000),
+      x1: isHsdFormat ? phase.end : new Date(phase.end * 1000),
       yref: "paper",
       y0: 0,
       y1: 1,
@@ -1811,11 +2076,11 @@ function PhaseIdentification() {
       line: { width: 0 },
       layer: "below",
     }));
-  }, [intervalPhases]);
+  }, [intervalPhases, isHsdFormat]);
 
   const phaseLayoutAnnotations = useMemo(() => {
     return intervalPhases.map((phase) => ({
-      x: new Date(((phase.start + phase.end) / 2) * 1000),
+      x: isHsdFormat ? (phase.start + phase.end) / 2 : new Date(((phase.start + phase.end) / 2) * 1000),
       y: 1.02,
       xref: "x",
       yref: "paper",
@@ -1825,7 +2090,57 @@ function PhaseIdentification() {
       align: "center",
       bgcolor: "rgba(0,0,0,0)",
     }));
-  }, [intervalPhases]);
+  }, [intervalPhases, isHsdFormat]);
+
+  // Curseur et phases pour les graphiques du CSV2 (cavalier)
+  // Les données cavalier sont déjà décalées par csv2Offset dans timesDate2,
+  // donc le curseur utilise les mêmes coordonnées que les graphiques selle
+  const markerShape2 = useMemo(() => {
+    const markerX = isHsdFormat ? currentTime : new Date(currentTime * 1000);
+    return {
+      type: "line",
+      x0: markerX,
+      x1: markerX,
+      y0: 0,
+      y1: 1,
+      yref: "paper",
+      line: { color: "#ff4d4f", width: 2, dash: "solid" },
+    };
+  }, [currentTime, isHsdFormat]);
+
+  const phaseShapes2 = useMemo(() => {
+    return intervalPhases.map((phase) => ({
+      type: "rect",
+      xref: "x",
+      x0: isHsdFormat ? phase.start : new Date(phase.start * 1000),
+      x1: isHsdFormat ? phase.end : new Date(phase.end * 1000),
+      yref: "paper",
+      y0: 0,
+      y1: 1,
+      fillcolor: getPhaseColor(phase.phaseType),
+      opacity: 0.28,
+      line: { width: 0 },
+      layer: "below",
+    }));
+  }, [intervalPhases, isHsdFormat]);
+
+  const shapesWithMarker2 = useMemo(() => {
+    return [...phaseShapes2, markerShape2];
+  }, [phaseShapes2, markerShape2]);
+
+  const phaseLayoutAnnotations2 = useMemo(() => {
+    return intervalPhases.map((phase) => ({
+      x: isHsdFormat ? (phase.start + phase.end) / 2 : new Date(((phase.start + phase.end) / 2) * 1000),
+      y: 1.02,
+      xref: "x",
+      yref: "paper",
+      text: getPhaseLabel(phase.phaseType),
+      showarrow: false,
+      font: { color: "#cdd6e5", size: 11 },
+      align: "center",
+      bgcolor: "rgba(0,0,0,0)",
+    }));
+  }, [intervalPhases, isHsdFormat]);
 
   const shapesWithMarker = useMemo(() => {
     return [...phaseShapes, markerShape];
@@ -1961,11 +2276,29 @@ function PhaseIdentification() {
   };
 
   const plotLayoutBase = useMemo(() => {
+    // Pour les fichiers HSD, utiliser un axe X numérique (secondes)
+    const isHsd = series?.isHsdFormat || series2?.isHsdFormat;
+    
     return {
+      uirevision: "stable",
       margin: { l: 50, r: 20, t: 36, b: 40 },
       paper_bgcolor: "rgba(0,0,0,0)",
       plot_bgcolor: "rgba(8,13,20,0.85)",
-      xaxis: {
+      hovermode: "x unified",
+      xaxis: isHsd ? {
+        type: "linear",
+        title: "Temps (s)",
+        gridcolor: "rgba(255,255,255,0.12)",
+        color: "#cdd6e5",
+        showgrid: true,
+        zeroline: false,
+        nticks: 20,
+        showspikes: true,
+        spikecolor: "#cdd6e5",
+        spikethickness: 1,
+        spikedash: "dot",
+        spikemode: "across",
+      } : {
         type: "date",
         tickformat: "%M:%S.%L",
         title: "Temps (mm:ss)",
@@ -1974,6 +2307,11 @@ function PhaseIdentification() {
         showgrid: true,
         zeroline: false,
         nticks: 20,
+        showspikes: true,
+        spikecolor: "#cdd6e5",
+        spikethickness: 1,
+        spikedash: "dot",
+        spikemode: "across",
       },
       yaxis: {
         gridcolor: "rgba(255,255,255,0.12)",
@@ -1992,7 +2330,7 @@ function PhaseIdentification() {
         font: { color: "#cdd6e5" },
       },
     };
-  }, []);
+  }, [series, series2]);
 
   const onPlotClick = (event) => {
     const point = event?.points?.[0];
@@ -2002,40 +2340,40 @@ function PhaseIdentification() {
 
   return (
     <div className="app">
-      <header className="app-header">
-        <div className="brand-block">
-          <img
-            src={freejumpLogo}
-            alt="Freejump"
-            className="brand-logo"
-            draggable={false}
-          />
-          <div>
-          <p className="eyebrow">Freejump Motion Lab</p>
-          <h1>Analyse synchronisée</h1>
-          <p className="subtitle">
-            Vidéo + IMU synchronisées, clic direct pour explorer les moments
-            clés.
+      {/* Overlay de chargement */}
+      {isLoading && (
+        <div style={{
+          position: "fixed",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          backgroundColor: "rgba(0, 0, 0, 0.7)",
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          justifyContent: "center",
+          zIndex: 9999,
+        }}>
+          <div style={{
+            width: "60px",
+            height: "60px",
+            border: "4px solid rgba(255, 255, 255, 0.2)",
+            borderTopColor: "#3498db",
+            borderRadius: "50%",
+            animation: "spin 1s linear infinite",
+          }} />
+          <p style={{ color: "#fff", marginTop: "20px", fontSize: "16px" }}>
+            {loadingMessage || "Chargement..."}
           </p>
-          </div>
+          <style>{`
+            @keyframes spin {
+              to { transform: rotate(360deg); }
+            }
+          `}</style>
         </div>
-        <div className="stat-grid">
-          <div className="stat">
-            <span>Durée</span>
-            <strong>{formatTime(duration)}</strong>
-          </div>
-          <div className="stat">
-            <span>Échantillonnage</span>
-            <strong>
-              {series ? `${series.sampleRate.toFixed(1)} Hz` : "—"}
-            </strong>
-          </div>
-          <div className="stat">
-            <span>Curseur</span>
-            <strong>{formatTime(currentTime)}</strong>
-          </div>
-        </div>
-      </header>
+      )}
+      <header className="app-header" style={{ display: "none" }}></header>
 
       <div className="app-body">
         <aside className="panel">
@@ -2083,6 +2421,26 @@ function PhaseIdentification() {
             {error && <div className="error">{error}</div>}
           </div>
 
+          {/* Vidéo – dans le bandeau latéral */}
+          <div className="panel-section">
+            <h2>Vidéo</h2>
+            <div className="video-shell" style={{ borderRadius: "6px", overflow: "hidden" }}>
+              <video
+                ref={videoRef}
+                src={videoPath || undefined}
+                controls
+                onTimeUpdate={handleTimeUpdate}
+                onError={() =>
+                  setVideoError(
+                    "Impossible de lire la vidéo. Vérifie le format ou le chemin.",
+                  )
+                }
+                style={{ width: "100%", display: "block" }}
+              />
+            </div>
+            {videoError && <div className="error" style={{ fontSize: "10px" }}>{videoError}</div>}
+          </div>
+
           <div className="panel-section">
             <h2>Synchronisation</h2>
             <p
@@ -2110,18 +2468,29 @@ function PhaseIdentification() {
               >
                 − 1s
               </button>
-              <div
+              <input
+                type="number"
+                step="0.1"
+                value={videoOffset}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  if (!isNaN(v)) setVideoOffset(v);
+                }}
                 style={{
                   flex: 1,
                   textAlign: "center",
                   fontWeight: "bold",
                   fontSize: "15px",
                   color: videoOffset === 0 ? "#8b95a7" : "#2f8cff",
+                  background: "rgba(255,255,255,0.06)",
+                  border: "1px solid rgba(255,255,255,0.12)",
+                  borderRadius: "4px",
+                  padding: "4px 8px",
+                  outline: "none",
+                  width: "80px",
+                  MozAppearance: "textfield",
                 }}
-              >
-                {videoOffset >= 0 ? "+" : ""}
-                {videoOffset.toFixed(1)}s
-              </div>
+              />
               <button
                 className="ghost"
                 onClick={() => setVideoOffset((prev) => prev + 1)}
@@ -2173,18 +2542,29 @@ function PhaseIdentification() {
                 >
                   − 1s
                 </button>
-                <div
+                <input
+                  type="number"
+                  step="0.1"
+                  value={csv2Offset}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (!isNaN(v)) setCsv2Offset(v);
+                  }}
                   style={{
                     flex: 1,
                     textAlign: "center",
                     fontWeight: "bold",
                     fontSize: "15px",
                     color: csv2Offset === 0 ? "#8b95a7" : "#2bbf6a",
+                    background: "rgba(255,255,255,0.06)",
+                    border: "1px solid rgba(255,255,255,0.12)",
+                    borderRadius: "4px",
+                    padding: "4px 8px",
+                    outline: "none",
+                    width: "80px",
+                    MozAppearance: "textfield",
                   }}
-                >
-                  {csv2Offset >= 0 ? "+" : ""}
-                  {csv2Offset.toFixed(1)}s
-                </div>
+                />
                 <button
                   className="ghost"
                   onClick={() => setCsv2Offset((prev) => prev + 1)}
@@ -2210,6 +2590,7 @@ function PhaseIdentification() {
             </div>
           )}
 
+          {/* Section Filtre passe-bande désactivée temporairement pour les performances
           <div className="panel-section">
             <h2>Filtrage</h2>
             <p
@@ -2293,6 +2674,7 @@ function PhaseIdentification() {
               </div>
             </div>
           </div>
+          */}
 
           <div className="panel-section">
             <h2>Phases</h2>
@@ -2507,1139 +2889,160 @@ function PhaseIdentification() {
         </aside>
 
         <main className="main">
-          {series && videoPath ? (
-            <div className="media-row">
-              <section className="video-card" style={{ margin: 0 }}>
-                <div className="video-shell">
-                  <video
-                    ref={videoRef}
-                    src={videoPath || undefined}
-                    controls
-                    onTimeUpdate={handleTimeUpdate}
-                    onError={() =>
-                      setVideoError(
-                        "Impossible de lire la vidéo. Vérifie le format ou le chemin.",
-                      )
-                    }
-                  />
-                </div>
-                {videoError && <div className="error">{videoError}</div>}
-              </section>
-              <section className="plot-card switchable-panel" style={{ margin: 0 }}>
-                <div className="plot-header">
-                  <h3>
-                    {mediaPanelTab === "sync"
-                      ? "Synchronisation"
-                      : "Features (fenêtre courante)"}
-                  </h3>
-                  <div className="panel-toggle">
+          {/* Graphique Selle */}
+          {series ? (
+            <section className="plot-card" style={{ margin: 0 }}>
+              <div className="plot-header">
+                <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+                  <h3 style={{ margin: 0 }}>Selle</h3>
+                  <div style={{ display: "flex", gap: "2px", background: "rgba(255,255,255,0.06)", borderRadius: "6px", padding: "2px" }}>
                     <button
-                      className={mediaPanelTab === "sync" ? "primary" : "ghost"}
-                      onClick={() => setMediaPanelTab("sync")}
-                    >
-                      Graphique
-                    </button>
-                    <button
-                      className={mediaPanelTab === "features" ? "primary" : "ghost"}
-                      onClick={() => setMediaPanelTab("features")}
-                    >
-                      Features
-                    </button>
-                  </div>
-                </div>
-                {mediaPanelTab === "sync" ? (
-                  <>
-                    <div className="plot-subnav">
-                      <button
-                        className={syncGraphTab === "acc" ? "primary" : "ghost"}
-                        onClick={() => setSyncGraphTab("acc")}
-                      >
-                        Accéléromètre
-                      </button>
-                      <button
-                        className={syncGraphTab === "gyro" ? "primary" : "ghost"}
-                        onClick={() => setSyncGraphTab("gyro")}
-                      >
-                        Gyroscope
-                      </button>
-                    </div>
-                    <Plot
-                      data={syncGraphTab === "acc" ? accPlotData : gyroPlotData}
-                      layout={{
-                        ...plotLayoutBase,
-                        title: { text: "", font: { color: "#e8edf8", size: 14 } },
-                        shapes: shapesWithMarker,
-                        annotations: phaseLayoutAnnotations,
-                        margin: { l: 50, r: 20, t: 10, b: 40 },
+                      onClick={() => setSelleGraphMode("acc")}
+                      style={{
+                        padding: "4px 12px", fontSize: "11px", fontWeight: 600, border: "none", borderRadius: "4px", cursor: "pointer",
+                        background: selleGraphMode === "acc" ? "#2f8cff" : "transparent",
+                        color: selleGraphMode === "acc" ? "#fff" : "#8b95a7",
                       }}
-                      config={{ displaylogo: false, responsive: true }}
-                      onClick={onPlotClick}
-                      style={{ width: "100%", height: "100%" }}
-                      useResizeHandler
-                      plotly={Plotly}
-                    />
-                  </>
-                ) : (
-                  <div className="feature-panel">
-                    <div className="feature-card-header">
-                      <p className="muted">
-                        Calculées sur {safeMetricWindow.toFixed(2)}s autour du curseur.
-                      </p>
-                      <label className="window-input">
-                        Fenêtre (s)
-                        <input
-                          type="number"
-                          min="0.25"
-                          max="10"
-                          step="0.25"
-                          value={metricWindow}
-                          onChange={(event) => {
-                            const nextValue = Number(event.target.value);
-                            if (Number.isNaN(nextValue)) {
-                              setMetricWindow(DEFAULT_METRIC_WINDOW);
-                            } else {
-                              setMetricWindow(clamp(nextValue, 0.25, 10));
-                            }
-                          }}
-                        />
-                      </label>
-                    </div>
-                    <div className="feature-columns">
-                      <div className="feature-card">
-                        <div className="feature-card-title">
-                          <h4>Saddle (CSV1)</h4>
-                          <span className="feature-card-note">Source principale</span>
-                        </div>
-                        <dl className="feature-grid">
-                          {FEATURE_METRIC_DEFS.map((definition) => (
-                            <div key={`csv1-${definition.key}`}>
-                              <dt>{definition.label}</dt>
-                              <dd>{formatMetricValue(windowMetricsPrimary, definition)}</dd>
-                            </div>
-                          ))}
-                        </dl>
-                      </div>
-                      <div className={`feature-card${series2 ? "" : " is-disabled"}`}>
-                        <div className="feature-card-title">
-                          <h4>Vest (CSV2)</h4>
-                          <span className="feature-card-note">
-                            {series2 ? "Synchronisé" : "N/A"}
-                          </span>
-                        </div>
-                        <dl className="feature-grid">
-                          {FEATURE_METRIC_DEFS.map((definition) => (
-                            <div key={`csv2-${definition.key}`}>
-                              <dt>{definition.label}</dt>
-                              <dd>{formatMetricValue(windowMetricsSecondary, definition)}</dd>
-                            </div>
-                          ))}
-                        </dl>
-                        {!series2 && (
-                          <p className="feature-card-note">
-                            Charge CSV cavalier pour activer cette colonne.
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                    <div className={`feature-card coupling-card${series2 ? "" : " is-disabled"}`}>
-                      <div className="feature-card-title">
-                        <h4>Couplage (Selle ↔ Cavalier)</h4>
-                        <span className="feature-card-note">+/- 0.5 s</span>
-                      </div>
-                      {series2 ? (
-                        <dl className="feature-grid coupling-grid">
-                          {COUPLING_METRIC_DEFS.map((definition) => (
-                            <div key={`coupling-${definition.key}`}>
-                              <dt>{definition.label}</dt>
-                              <dd>{formatMetricValue(crossMetrics ?? {}, definition)}</dd>
-                            </div>
-                          ))}
-                        </dl>
-                      ) : (
-                        <p className="feature-card-note">
-                          Charge CSV cavalier pour calculer le couplage.
-                        </p>
-                      )}
-                    </div>
+                    >
+                      Accéléromètre
+                    </button>
+                    <button
+                      onClick={() => setSelleGraphMode("gyro")}
+                      style={{
+                        padding: "4px 12px", fontSize: "11px", fontWeight: 600, border: "none", borderRadius: "4px", cursor: "pointer",
+                        background: selleGraphMode === "gyro" ? "#2f8cff" : "transparent",
+                        color: selleGraphMode === "gyro" ? "#fff" : "#8b95a7",
+                      }}
+                    >
+                      Gyroscope
+                    </button>
                   </div>
-                )}
-              </section>
-            </div>
-          ) : (
-            <section className="video-card">
-              <div className="video-shell">
-                <video
-                  ref={videoRef}
-                  src={videoPath || undefined}
-                  controls
-                  onTimeUpdate={handleTimeUpdate}
-                  onError={() =>
-                    setVideoError(
-                      "Impossible de lire la vidéo. Vérifie le format ou le chemin.",
-                    )
-                  }
-                />
+                </div>
+                <div style={{ display: "flex", gap: "12px", fontSize: "12px" }}>
+                  {selleGraphMode === "acc" ? (
+                    <>
+                      {[{key:"ax",color:"#2f8cff"},{key:"ay",color:"#00c2b2"},{key:"az",color:"#f5b73b"},{key:"magnitude",color:"#ff4757",bold:true}].map(t => (
+                        <label key={t.key} style={{ display: "flex", alignItems: "center", gap: "4px", cursor: "pointer" }}>
+                          <input type="checkbox" checked={visibleAccTraces[t.key]} onChange={e => setVisibleAccTraces(p => ({...p, [t.key]: e.target.checked}))} />
+                          <span style={{ color: t.color, fontWeight: t.bold ? 600 : 400 }}>{t.key}</span>
+                        </label>
+                      ))}
+                    </>
+                  ) : (
+                    <>
+                      {[{key:"gx",color:"#fc5b3f"},{key:"gy",color:"#8c7bff"},{key:"gz",color:"#2bbf6a"},{key:"magnitude",color:"#ff4757",bold:true}].map(t => (
+                        <label key={t.key} style={{ display: "flex", alignItems: "center", gap: "4px", cursor: "pointer" }}>
+                          <input type="checkbox" checked={visibleGyroTraces[t.key]} onChange={e => setVisibleGyroTraces(p => ({...p, [t.key]: e.target.checked}))} />
+                          <span style={{ color: t.color, fontWeight: t.bold ? 600 : 400 }}>{t.key}</span>
+                        </label>
+                      ))}
+                    </>
+                  )}
+                  <span style={{ color: "#8b95a7", fontSize: "11px", marginLeft: "8px" }}>
+                    {formatTime(currentTime)} | {series ? `${series.sampleRate.toFixed(0)}Hz` : "—"} | {selleGraphMode === "acc" ? "mg" : "mdps"}
+                  </span>
+                </div>
               </div>
-              {videoError && <div className="error">{videoError}</div>}
+              <Plot
+                data={selleGraphMode === "acc" ? accPlotData : gyroPlotData}
+                layout={{
+                  ...plotLayoutBase,
+                  uirevision: `selle-${selleGraphMode}`,
+                  title: { text: "", font: { color: "#e8edf8", size: 16 } },
+                  shapes: shapesWithMarker,
+                  annotations: phaseLayoutAnnotations,
+                  margin: { l: 50, r: 20, t: 10, b: 40 },
+                }}
+                config={{ displaylogo: false, responsive: true }}
+                onClick={onPlotClick}
+                style={{ width: "100%", height: "320px" }}
+                useResizeHandler
+                plotly={Plotly}
+              />
+            </section>
+          ) : (
+            <section className="plot-card" style={{ textAlign: "center", padding: "60px 20px" }}>
+              <h3 style={{ color: "#8b95a7", marginBottom: "12px" }}>Aucun fichier CSV selle chargé</h3>
+              <p style={{ color: "#6b7280" }}>Clique sur "Charger CSV selle" pour commencer l'analyse</p>
             </section>
           )}
 
-          {/* Graphiques côte à côte si 2 CSV chargés, sinon graphiques pleine largeur */}
-          {series2 && series ? (
-            <>
-              {/* Graphique combiné avec les deux courbes superposées */}
-              <section className="plot-card">
-                <div className="plot-header">
-                  <h3>Comparaison des magnitudes (Selle vs Cavalier)</h3>
-                  <div style={{ fontSize: "12px", color: "#8b95a7" }}>
-                    <span style={{ color: "#ff4757", fontWeight: "600" }}>
-                      ■
-                    </span>{" "}
-                    Selle
-                    <span
+          {/* Graphique Cavalier */}
+          {series2 ? (
+            <section className="plot-card" style={{ margin: 0 }}>
+              <div className="plot-header">
+                <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+                  <h3 style={{ margin: 0 }}>Cavalier</h3>
+                  <div style={{ display: "flex", gap: "2px", background: "rgba(255,255,255,0.06)", borderRadius: "6px", padding: "2px" }}>
+                    <button
+                      onClick={() => setCavalierGraphMode("acc")}
                       style={{
-                        marginLeft: "16px",
-                        color: "#2bbf6a",
-                        fontWeight: "600",
+                        padding: "4px 12px", fontSize: "11px", fontWeight: 600, border: "none", borderRadius: "4px", cursor: "pointer",
+                        background: cavalierGraphMode === "acc" ? "#2bbf6a" : "transparent",
+                        color: cavalierGraphMode === "acc" ? "#fff" : "#8b95a7",
                       }}
                     >
-                      ■
-                    </span>{" "}
-                    Cavalier
+                      Accéléromètre
+                    </button>
+                    <button
+                      onClick={() => setCavalierGraphMode("gyro")}
+                      style={{
+                        padding: "4px 12px", fontSize: "11px", fontWeight: 600, border: "none", borderRadius: "4px", cursor: "pointer",
+                        background: cavalierGraphMode === "gyro" ? "#2bbf6a" : "transparent",
+                        color: cavalierGraphMode === "gyro" ? "#fff" : "#8b95a7",
+                      }}
+                    >
+                      Gyroscope
+                    </button>
                   </div>
                 </div>
-                <Plot
-                  data={[
-                    {
-                      x: timesDate,
-                      y: filteredMagnitude1,
-                      name: "Selle",
-                      mode: "lines",
-                      line: { color: "#ff4757", width: 2 },
-                    },
-                    {
-                      x: timesDate2,
-                      y: filteredMagnitude2,
-                      name: "Cavalier",
-                      mode: "lines",
-                      line: { color: "#2bbf6a", width: 2 },
-                    },
-                  ]}
-                  layout={{
-                    ...plotLayoutBase,
-                    title: { text: "", font: { color: "#e8edf8", size: 16 } },
-                    shapes: shapesWithMarker,
-                    annotations: phaseLayoutAnnotations,
-                    margin: { l: 50, r: 20, t: 10, b: 40 },
-                  }}
-                  config={{ displaylogo: false, responsive: true }}
-                  onClick={onPlotClick}
-                  style={{ width: "100%", height: "320px" }}
-                  useResizeHandler
-                  plotly={Plotly}
-                />
-              </section>
-
-              {/* Graphique de corrélation et différence */}
-              <section className="plot-card">
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "1fr 1fr",
-                    gap: "18px",
-                    height: "100%",
-                  }}
-                >
-                  <div>
-                    <div className="plot-header">
-                      <h3>Différence (Selle - Cavalier)</h3>
-                    </div>
-                    <Plot
-                      data={[
-                        {
-                          x:
-                            alignedData?.timesAligned.map(
-                              (t) => new Date(t * 1000),
-                            ) || [],
-                          y: differenceData,
-                          name: "Différence",
-                          mode: "lines",
-                          line: { color: "#2f8cff", width: 1.5 },
-                          fill: "tozeroy",
-                          fillcolor: "rgba(47, 140, 255, 0.2)",
-                        },
-                      ]}
-                      layout={{
-                        ...plotLayoutBase,
-                        title: {
-                          text: "",
-                          font: { color: "#e8edf8", size: 16 },
-                        },
-                        shapes: [
-                          markerShape,
-                          {
-                            type: "line",
-                            x0: 0,
-                            x1: 1,
-                            xref: "paper",
-                            y0: 0,
-                            y1: 0,
-                            line: { color: "rgba(255,255,255,0.3)", width: 1 },
-                          },
-                        ],
-                        margin: { l: 50, r: 20, t: 10, b: 40 },
-                      }}
-                      config={{ displaylogo: false, responsive: true }}
-                      onClick={onPlotClick}
-                      style={{ width: "100%", height: "320px" }}
-                      useResizeHandler
-                      plotly={Plotly}
-                    />
-                  </div>
-
-                  <div>
-                    <div className="plot-header">
-                      <h3>Similarité DTW au fil du temps</h3>
-                      <div style={{ fontSize: "11px", color: "#8b95a7" }}>
-                        Fenêtre glissante 2s • Plus la distance est faible, plus les signaux sont similaires
-                      </div>
-                    </div>
-                    <Plot
-                      data={[
-                        {
-                          x: dtwOverTime?.times.map(t => new Date(t * 1000)) || [],
-                          y: dtwOverTime?.distances || [],
-                          name: "Distance DTW",
-                          mode: "lines",
-                          line: { color: "#ff4757", width: 2 },
-                          yaxis: "y",
-                        },
-                        {
-                          x: dtwOverTime?.times.map(t => new Date(t * 1000)) || [],
-                          y: dtwOverTime?.correlations || [],
-                          name: "Corrélation",
-                          mode: "lines",
-                          line: { color: "#2bbf6a", width: 2 },
-                          yaxis: "y2",
-                        },
-                      ]}
-                      layout={{
-                        ...plotLayoutBase,
-                        title: {
-                          text: "",
-                          font: { color: "#e8edf8", size: 16 },
-                        },
-                        yaxis: {
-                          ...plotLayoutBase.yaxis,
-                          title: "Distance DTW",
-                          titlefont: { color: "#ff4757" },
-                          tickfont: { color: "#ff4757" },
-                        },
-                        yaxis2: {
-                          title: "Corrélation",
-                          overlaying: "y",
-                          side: "right",
-                          titlefont: { color: "#2bbf6a" },
-                          tickfont: { color: "#2bbf6a" },
-                          gridcolor: "rgba(255,255,255,0.0)",
-                          zeroline: true,
-                          zerolinecolor: "rgba(255,255,255,0.15)",
-                        },
-                        shapes: [markerShape],
-                        margin: { l: 60, r: 60, t: 10, b: 40 },
-                      }}
-                      config={{ displaylogo: false, responsive: true }}
-                      onClick={onPlotClick}
-                      style={{ width: "100%", height: "320px" }}
-                      useResizeHandler
-                      plotly={Plotly}
-                    />
-                  </div>
+                <div style={{ display: "flex", gap: "12px", fontSize: "12px" }}>
+                  {cavalierGraphMode === "acc" ? (
+                    <>
+                      {[{key:"ax",color:"#fc5b3f"},{key:"ay",color:"#8c7bff"},{key:"az",color:"#2bbf6a"},{key:"magnitude",color:"#ff4757",bold:true}].map(t => (
+                        <label key={t.key} style={{ display: "flex", alignItems: "center", gap: "4px", cursor: "pointer" }}>
+                          <input type="checkbox" checked={visibleAccTraces2[t.key]} onChange={e => setVisibleAccTraces2(p => ({...p, [t.key]: e.target.checked}))} />
+                          <span style={{ color: t.color, fontWeight: t.bold ? 600 : 400 }}>{t.key}</span>
+                        </label>
+                      ))}
+                    </>
+                  ) : (
+                    <>
+                      {[{key:"gx",color:"#fc5b3f"},{key:"gy",color:"#8c7bff"},{key:"gz",color:"#2bbf6a"},{key:"magnitude",color:"#ff4757",bold:true}].map(t => (
+                        <label key={t.key} style={{ display: "flex", alignItems: "center", gap: "4px", cursor: "pointer" }}>
+                          <input type="checkbox" checked={visibleGyroTraces2[t.key]} onChange={e => setVisibleGyroTraces2(p => ({...p, [t.key]: e.target.checked}))} />
+                          <span style={{ color: t.color, fontWeight: t.bold ? 600 : 400 }}>{t.key}</span>
+                        </label>
+                      ))}
+                    </>
+                  )}
+                  <span style={{ color: "#8b95a7", fontSize: "11px", marginLeft: "8px" }}>
+                    {series2 ? `${series2.sampleRate.toFixed(0)}Hz` : "—"} | {cavalierGraphMode === "acc" ? "mg" : "mdps"}
+                  </span>
                 </div>
-              </section>
-
-              {/* Graphique de corrélation */}
-              <section className="plot-card">
-                <div className="plot-header">
-                  <h3>Corrélation Selle vs Cavalier</h3>
-                </div>
-                <Plot
-                  data={[
-                    {
-                      x: alignedData?.mag1 || [],
-                      y: alignedData?.mag2Aligned || [],
-                      mode: "markers",
-                      type: "scatter",
-                      marker: {
-                        color: alignedData?.timesAligned || [],
-                        colorscale: "Viridis",
-                        size: 3,
-                        opacity: 0.6,
-                        showscale: false,
-                      },
-                      name: "Points",
-                    },
-                    {
-                      x: [
-                        0,
-                        Math.max(
-                          ...(alignedData?.mag1 || [0]),
-                          ...(alignedData?.mag2Aligned || [0]),
-                        ),
-                      ],
-                      y: [
-                        0,
-                        Math.max(
-                          ...(alignedData?.mag1 || [0]),
-                          ...(alignedData?.mag2Aligned || [0]),
-                        ),
-                      ],
-                      mode: "lines",
-                      line: {
-                        color: "rgba(255,255,255,0.3)",
-                        dash: "dash",
-                        width: 1,
-                      },
-                      name: "y=x",
-                      showlegend: false,
-                    },
-                  ]}
-                  layout={{
-                    ...plotLayoutBase,
-                    title: {
-                      text: "",
-                      font: { color: "#e8edf8", size: 16 },
-                    },
-                    xaxis: {
-                      ...plotLayoutBase.xaxis,
-                      title: "Selle Magnitude (mg)",
-                      type: "linear",
-                      tickformat: undefined,
-                    },
-                    yaxis: {
-                      ...plotLayoutBase.yaxis,
-                      title: "Cavalier Magnitude (mg)",
-                    },
-                    margin: { l: 60, r: 20, t: 10, b: 50 },
-                    shapes: [],
-                  }}
-                  config={{ displaylogo: false, responsive: true }}
-                  style={{ width: "100%", height: "320px" }}
-                  useResizeHandler
-                  plotly={Plotly}
-                />
-              </section>
-
-              {/* Graphiques détaillés séparés */}
-              <section className="plot-card">
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "1fr 1fr",
-                    gap: "18px",
-                    height: "100%",
-                  }}
-                >
-                  <div>
-                    <div className="plot-header">
-                      <h3>Accélération Selle (mg)</h3>
-                      <div
-                        style={{
-                          display: "flex",
-                          gap: "12px",
-                          fontSize: "12px",
-                        }}
-                      >
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleAccTraces.ax}
-                            onChange={(e) =>
-                              setVisibleAccTraces((prev) => ({
-                                ...prev,
-                                ax: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#fc5b3f" }}>ax</span>
-                        </label>
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleAccTraces.ay}
-                            onChange={(e) =>
-                              setVisibleAccTraces((prev) => ({
-                                ...prev,
-                                ay: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#8c7bff" }}>ay</span>
-                        </label>
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleAccTraces.az}
-                            onChange={(e) =>
-                              setVisibleAccTraces((prev) => ({
-                                ...prev,
-                                az: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#2bbf6a" }}>az</span>
-                        </label>
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleAccTraces.magnitude}
-                            onChange={(e) =>
-                              setVisibleAccTraces((prev) => ({
-                                ...prev,
-                                magnitude: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#ff4757", fontWeight: "600" }}>
-                            magnitude
-                          </span>
-                        </label>
-                      </div>
-                    </div>
-                    <Plot
-                      data={accPlotData}
-                      layout={{
-                        ...plotLayoutBase,
-                        title: {
-                          text: "",
-                          font: { color: "#e8edf8", size: 16 },
-                        },
-                        shapes: shapesWithMarker,
-                        annotations: phaseLayoutAnnotations,
-                        margin: { l: 50, r: 20, t: 10, b: 40 },
-                      }}
-                      config={{ displaylogo: false, responsive: true }}
-                      onClick={onPlotClick}
-                      style={{ width: "100%", height: "320px" }}
-                      useResizeHandler
-                      plotly={Plotly}
-                    />
-                  </div>
-
-                  <div>
-                    <div className="plot-header">
-                      <h3>Accélération Cavalier (mg)</h3>
-                      <div
-                        style={{
-                          display: "flex",
-                          gap: "12px",
-                          fontSize: "12px",
-                        }}
-                      >
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleAccTraces2.ax}
-                            onChange={(e) =>
-                              setVisibleAccTraces2((prev) => ({
-                                ...prev,
-                                ax: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#fc5b3f" }}>ax</span>
-                        </label>
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleAccTraces2.ay}
-                            onChange={(e) =>
-                              setVisibleAccTraces2((prev) => ({
-                                ...prev,
-                                ay: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#8c7bff" }}>ay</span>
-                        </label>
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleAccTraces2.az}
-                            onChange={(e) =>
-                              setVisibleAccTraces2((prev) => ({
-                                ...prev,
-                                az: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#2bbf6a" }}>az</span>
-                        </label>
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleAccTraces2.magnitude}
-                            onChange={(e) =>
-                              setVisibleAccTraces2((prev) => ({
-                                ...prev,
-                                magnitude: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#ff4757", fontWeight: "600" }}>
-                            magnitude
-                          </span>
-                        </label>
-                      </div>
-                    </div>
-                    <Plot
-                      data={accPlotData2}
-                      layout={{
-                        ...plotLayoutBase,
-                        title: {
-                          text: "",
-                          font: { color: "#e8edf8", size: 16 },
-                        },
-                        shapes: shapesWithMarker,
-                        annotations: phaseLayoutAnnotations,
-                        margin: { l: 50, r: 20, t: 10, b: 40 },
-                      }}
-                      config={{ displaylogo: false, responsive: true }}
-                      onClick={onPlotClick}
-                      style={{ width: "100%", height: "320px" }}
-                      useResizeHandler
-                      plotly={Plotly}
-                    />
-                  </div>
-                </div>
-              </section>
-
-              <section className="plot-card">
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "1fr 1fr",
-                    gap: "18px",
-                    height: "100%",
-                  }}
-                >
-                  <div>
-                    <div className="plot-header">
-                      <h3>Gyroscope Selle (mdps)</h3>
-                      <div
-                        style={{
-                          display: "flex",
-                          gap: "12px",
-                          fontSize: "12px",
-                        }}
-                      >
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleGyroTraces.gx}
-                            onChange={(e) =>
-                              setVisibleGyroTraces((prev) => ({
-                                ...prev,
-                                gx: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#fc5b3f" }}>gx</span>
-                        </label>
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleGyroTraces.gy}
-                            onChange={(e) =>
-                              setVisibleGyroTraces((prev) => ({
-                                ...prev,
-                                gy: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#8c7bff" }}>gy</span>
-                        </label>
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleGyroTraces.gz}
-                            onChange={(e) =>
-                              setVisibleGyroTraces((prev) => ({
-                                ...prev,
-                                gz: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#2bbf6a" }}>gz</span>
-                        </label>
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleGyroTraces.magnitude}
-                            onChange={(e) =>
-                              setVisibleGyroTraces((prev) => ({
-                                ...prev,
-                                magnitude: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#ff4757", fontWeight: "600" }}>
-                            magnitude
-                          </span>
-                        </label>
-                      </div>
-                    </div>
-                    <Plot
-                      data={gyroPlotData}
-                      layout={{
-                        ...plotLayoutBase,
-                        title: {
-                          text: "",
-                          font: { color: "#e8edf8", size: 16 },
-                        },
-                        shapes: shapesWithMarker,
-                        annotations: phaseLayoutAnnotations,
-                        margin: { l: 50, r: 20, t: 10, b: 40 },
-                      }}
-                      config={{ displaylogo: false, responsive: true }}
-                      onClick={onPlotClick}
-                      style={{ width: "100%", height: "320px" }}
-                      useResizeHandler
-                      plotly={Plotly}
-                    />
-                  </div>
-
-                  <div>
-                    <div className="plot-header">
-                      <h3>Gyroscope Cavalier (mdps)</h3>
-                      <div
-                        style={{
-                          display: "flex",
-                          gap: "12px",
-                          fontSize: "12px",
-                        }}
-                      >
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleGyroTraces2.gx}
-                            onChange={(e) =>
-                              setVisibleGyroTraces2((prev) => ({
-                                ...prev,
-                                gx: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#fc5b3f" }}>gx</span>
-                        </label>
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleGyroTraces2.gy}
-                            onChange={(e) =>
-                              setVisibleGyroTraces2((prev) => ({
-                                ...prev,
-                                gy: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#8c7bff" }}>gy</span>
-                        </label>
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleGyroTraces2.gz}
-                            onChange={(e) =>
-                              setVisibleGyroTraces2((prev) => ({
-                                ...prev,
-                                gz: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#2bbf6a" }}>gz</span>
-                        </label>
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={visibleGyroTraces2.magnitude}
-                            onChange={(e) =>
-                              setVisibleGyroTraces2((prev) => ({
-                                ...prev,
-                                magnitude: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span style={{ color: "#ff4757", fontWeight: "600" }}>
-                            magnitude
-                          </span>
-                        </label>
-                      </div>
-                    </div>
-                    <Plot
-                      data={gyroPlotData2}
-                      layout={{
-                        ...plotLayoutBase,
-                        title: {
-                          text: "",
-                          font: { color: "#e8edf8", size: 16 },
-                        },
-                        shapes: shapesWithMarker,
-                        annotations: phaseLayoutAnnotations,
-                        margin: { l: 50, r: 20, t: 10, b: 40 },
-                      }}
-                      config={{ displaylogo: false, responsive: true }}
-                      onClick={onPlotClick}
-                      style={{ width: "100%", height: "320px" }}
-                      useResizeHandler
-                      plotly={Plotly}
-                    />
-                  </div>
-                </div>
-              </section>
-            </>
-          ) : series ? (
-            <>
-              <section className="plot-card">
-                <div className="plot-header">
-                  <h3>Accélération (mg)</h3>
-                  <div
-                    style={{ display: "flex", gap: "12px", fontSize: "12px" }}
-                  >
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "4px",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={visibleAccTraces.ax}
-                        onChange={(e) =>
-                          setVisibleAccTraces((prev) => ({
-                            ...prev,
-                            ax: e.target.checked,
-                          }))
-                        }
-                      />
-                      <span style={{ color: "#2f8cff" }}>ax</span>
-                    </label>
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "4px",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={visibleAccTraces.ay}
-                        onChange={(e) =>
-                          setVisibleAccTraces((prev) => ({
-                            ...prev,
-                            ay: e.target.checked,
-                          }))
-                        }
-                      />
-                      <span style={{ color: "#00c2b2" }}>ay</span>
-                    </label>
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "4px",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={visibleAccTraces.az}
-                        onChange={(e) =>
-                          setVisibleAccTraces((prev) => ({
-                            ...prev,
-                            az: e.target.checked,
-                          }))
-                        }
-                      />
-                      <span style={{ color: "#f5b73b" }}>az</span>
-                    </label>
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "4px",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={visibleAccTraces.magnitude}
-                        onChange={(e) =>
-                          setVisibleAccTraces((prev) => ({
-                            ...prev,
-                            magnitude: e.target.checked,
-                          }))
-                        }
-                      />
-                      <span style={{ color: "#ff4757", fontWeight: "600" }}>
-                        magnitude
-                      </span>
-                    </label>
-                  </div>
-                </div>
-                <Plot
-                  data={accPlotData}
-                  layout={{
-                    ...plotLayoutBase,
-                    title: {
-                      text: "Accélérations",
-                      font: { color: "#e8edf8", size: 16 },
-                    },
-                    shapes: shapesWithMarker,
-                    annotations: phaseLayoutAnnotations,
-                  }}
-                  config={{ displaylogo: false, responsive: true }}
-                  onClick={onPlotClick}
-                  style={{ width: "100%", height: "320px" }}
-                  useResizeHandler
-                  plotly={Plotly}
-                />
-              </section>
-
-              <section className="plot-card">
-                <div className="plot-header">
-                  <h3>Gyroscope (mdps)</h3>
-                  <div
-                    style={{ display: "flex", gap: "12px", fontSize: "12px" }}
-                  >
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "4px",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={visibleGyroTraces.gx}
-                        onChange={(e) =>
-                          setVisibleGyroTraces((prev) => ({
-                            ...prev,
-                            gx: e.target.checked,
-                          }))
-                        }
-                      />
-                      <span style={{ color: "#fc5b3f" }}>gx</span>
-                    </label>
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "4px",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={visibleGyroTraces.gy}
-                        onChange={(e) =>
-                          setVisibleGyroTraces((prev) => ({
-                            ...prev,
-                            gy: e.target.checked,
-                          }))
-                        }
-                      />
-                      <span style={{ color: "#8c7bff" }}>gy</span>
-                    </label>
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "4px",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={visibleGyroTraces.gz}
-                        onChange={(e) =>
-                          setVisibleGyroTraces((prev) => ({
-                            ...prev,
-                            gz: e.target.checked,
-                          }))
-                        }
-                      />
-                      <span style={{ color: "#2bbf6a" }}>gz</span>
-                    </label>
-                    <label
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "4px",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={visibleGyroTraces.magnitude}
-                        onChange={(e) =>
-                          setVisibleGyroTraces((prev) => ({
-                            ...prev,
-                            magnitude: e.target.checked,
-                          }))
-                        }
-                      />
-                      <span style={{ color: "#ff4757", fontWeight: "600" }}>
-                        magnitude
-                      </span>
-                    </label>
-                  </div>
-                </div>
-                <Plot
-                  data={gyroPlotData}
-                  layout={{
-                    ...plotLayoutBase,
-                    title: {
-                      text: "Gyroscopes",
-                      font: { color: "#e8edf8", size: 16 },
-                    },
-                    shapes: shapesWithMarker,
-                    annotations: phaseLayoutAnnotations,
-                  }}
-                  config={{ displaylogo: false, responsive: true }}
-                  onClick={onPlotClick}
-                  style={{ width: "100%", height: "320px" }}
-                  useResizeHandler
-                  plotly={Plotly}
-                />
-              </section>
-            </>
+              </div>
+              <Plot
+                data={cavalierGraphMode === "acc" ? accPlotData2 : gyroPlotData2}
+                layout={{
+                  ...plotLayoutBase,
+                  uirevision: `cavalier-${cavalierGraphMode}`,
+                  title: { text: "", font: { color: "#e8edf8", size: 16 } },
+                  shapes: shapesWithMarker2,
+                  annotations: phaseLayoutAnnotations2,
+                  margin: { l: 50, r: 20, t: 10, b: 40 },
+                }}
+                config={{ displaylogo: false, responsive: true }}
+                onClick={onPlotClick}
+                revision={csv2Offset}
+                style={{ width: "100%", height: "320px" }}
+                useResizeHandler
+                plotly={Plotly}
+              />
+            </section>
           ) : (
-            <section
-              className="plot-card"
-              style={{ textAlign: "center", padding: "60px 20px" }}
-            >
-              <h3 style={{ color: "#8b95a7", marginBottom: "12px" }}>
-                Aucun fichier CSV chargé
-              </h3>
-              <p style={{ color: "#6b7280" }}>
-                Clique sur "Charger CSV selle" pour commencer l'analyse
-              </p>
+            <section className="plot-card" style={{ textAlign: "center", padding: "40px 20px" }}>
+              <h3 style={{ color: "#8b95a7", marginBottom: "8px" }}>Aucun fichier CSV cavalier chargé</h3>
+              <p style={{ color: "#6b7280", fontSize: "13px" }}>Clique sur "Charger CSV cavalier" pour ajouter le deuxième capteur</p>
             </section>
           )}
         </main>

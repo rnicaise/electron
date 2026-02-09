@@ -8,6 +8,7 @@
 
 .app-tabs {
   display: flex;
+  align-items: center;
   background: rgba(0, 0, 0, 0.4);
   border-bottom: 1px solid rgba(255, 255, 255, 0.1);
 }
@@ -138,10 +139,12 @@
 
 .app-header {
   display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 24px;
-  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 18px;
+  flex-wrap: nowrap;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--panel);
 }
 
 .brand-block {
@@ -213,7 +216,7 @@ h1 {
 
 .app-body {
   display: grid;
-  grid-template-columns: 280px 1fr;
+  grid-template-columns: 420px 1fr;
   gap: 22px;
   align-items: start;
 }
@@ -507,6 +510,13 @@ h1 {
 .media-row {
   display: grid;
   grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 18px;
+  align-items: stretch;
+}
+
+.top-row {
+  display: grid;
+  grid-template-columns: 1fr minmax(300px, 480px);
   gap: 18px;
   align-items: stretch;
 }

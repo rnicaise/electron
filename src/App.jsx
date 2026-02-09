@@ -1,6 +1,7 @@
 import { useState } from "react";
 import PhaseIdentification from "./PhaseIdentification";
 import SampleComparison from "./SampleComparison";
+import freejumpLogo from "./assets/logo.svg";
 import "./App.css";
 
 function App() {
@@ -9,6 +10,16 @@ function App() {
   return (
     <div className="app-container">
       <div className="app-tabs">
+        <div className="brand-block" style={{ padding: "0 20px 0 16px", gap: "10px", alignItems: "center", flexShrink: 0 }}>
+          <img
+            src={freejumpLogo}
+            alt="Freejump"
+            className="brand-logo"
+            style={{ width: "28px" }}
+            draggable={false}
+          />
+          <span style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--accent-soft)", textTransform: "uppercase", letterSpacing: "0.15em", whiteSpace: "nowrap" }}>Freejump Motion Lab</span>
+        </div>
         <button
           className={`app-tab ${activeTab === "phases" ? "active" : ""}`}
           onClick={() => setActiveTab("phases")}

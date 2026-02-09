@@ -3,6 +3,56 @@ import Plot from "react-plotly.js";
 import Plotly from "plotly.js-dist-min";
 import Papa from "papaparse";
 
+const normalizeFieldKey = (value) =>
+  String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, "")
+    .replace(/[^a-z0-9_]/g, "");
+
+const resolveKey = (fields, candidates) => {
+  if (!fields) return null;
+  const directMatch = candidates.find((key) => fields.includes(key));
+  if (directMatch) return directMatch;
+  const normalizedFields = fields.map((field) => ({
+    raw: field,
+    norm: normalizeFieldKey(field),
+  }));
+  const normalizedCandidates = candidates.map((key) => normalizeFieldKey(key));
+  const match = normalizedFields.find((field) =>
+    normalizedCandidates.includes(field.norm),
+  );
+  return match ? match.raw : null;
+};
+
+const toNumber = (value) => {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  const cleaned = String(value).trim().replace(/\s+/g, "").replace(",", ".");
+  const num = Number(cleaned);
+  return Number.isNaN(num) ? null : num;
+};
+
+const parseTimeToMs = (value) => {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value * 1000 : null;
+  const text = String(value).trim();
+  if (!text) return null;
+  const numeric = Number(text.replace(",", "."));
+  if (!Number.isNaN(numeric)) return numeric * 1000;
+  if (!text.includes(":")) return null;
+  const parts = text.split(":");
+  if (parts.length < 2 || parts.length > 3) return null;
+  const secondsText = parts.pop();
+  const minutesText = parts.pop();
+  const hoursText = parts.length ? parts.pop() : "0";
+  const seconds = Number(String(secondsText).replace(",", "."));
+  const minutes = Number(minutesText);
+  const hours = Number(hoursText);
+  if ([seconds, minutes, hours].some((v) => Number.isNaN(v))) return null;
+  return (hours * 3600 + minutes * 60 + seconds) * 1000;
+};
+
 export default function SampleComparison() {
   const [samples, setSamples] = useState([]);
   const [leftSample, setLeftSample] = useState(null);
@@ -37,22 +87,172 @@ export default function SampleComparison() {
   }, []);
 
   // Parser les données CSV
-  const parseCsvData = (rows) => {
-    const times = [];
-    const accX = [], accY = [], accZ = [];
-    const gyroX = [], gyroY = [], gyroZ = [];
+  const parseCsvData = (rows, fields = []) => {
+    const timestampMsKey = resolveKey(fields, [
+      "timestamp_ms",
+      "timestamp(ms)",
+      "timestamp[ms]",
+      "ts_ms",
+      "time_ms",
+    ]);
+    const timestampKey = resolveKey(fields, ["timestamp"]);
+    const timestampSKey = resolveKey(fields, [
+      "timestamp_s",
+      "timestamp(s)",
+      "timestamp[sec]",
+      "time_s",
+      "time(s)",
+      "time_sec",
+      "elapsed_time",
+      "elapsedtime",
+      "seconds",
+      "sec",
+      "s",
+      "time",
+      "t",
+    ]);
+    const dateKey = resolveKey(fields, ["dd/mm/yyyy", "date"]);
+    const timeKey = resolveKey(fields, ["hh:mm:ss.ms", "time"]);
+
+    const accXKey = resolveKey(fields, [
+      "acc_x_mg",
+      "IMU accX[mg]",
+      "accX[mg]",
+      "accx",
+      "acc_x",
+      "accxmg",
+      "accx(g)",
+      "accx[g]",
+      "ax",
+    ]);
+    const accYKey = resolveKey(fields, [
+      "acc_y_mg",
+      "IMU accY[mg]",
+      "accY[mg]",
+      "accy",
+      "acc_y",
+      "accymg",
+      "accy(g)",
+      "accy[g]",
+      "ay",
+    ]);
+    const accZKey = resolveKey(fields, [
+      "acc_z_mg",
+      "accZ[mg]",
+      "accz",
+      "acc_z",
+      "acczmg",
+      "accz(g)",
+      "accz[g]",
+      "az",
+    ]);
+
+    const gyroXKey = resolveKey(fields, [
+      "gyro_x_mdps",
+      "gyroX[mdps]",
+      "gyrox",
+      "gyro_x",
+      "gyroxmdps",
+      "gyrox(dps)",
+      "gyrox[dps]",
+      "gx",
+    ]);
+    const gyroYKey = resolveKey(fields, [
+      "gyro_y_mdps",
+      "gyroY[mdps]",
+      "gyroy",
+      "gyro_y",
+      "gyroymdps",
+      "gyroy(dps)",
+      "gyroy[dps]",
+      "gy",
+    ]);
+    const gyroZKey = resolveKey(fields, [
+      "gyro_z_mdps",
+      "gyroZ[mdps]",
+      "gyroz",
+      "gyro_z",
+      "gyrozmdps",
+      "gyroz(dps)",
+      "gyroz[dps]",
+      "gz",
+    ]);
+
+    const dataPoints = [];
 
     rows.forEach((row) => {
-      if (row.time !== undefined && row.time !== null) {
-        times.push(row.time);
-        accX.push(row.accX || row.ax || 0);
-        accY.push(row.accY || row.ay || 0);
-        accZ.push(row.accZ || row.az || 0);
-        gyroX.push(row.gyroX || row.gx || 0);
-        gyroY.push(row.gyroY || row.gy || 0);
-        gyroZ.push(row.gyroZ || row.gz || 0);
+      let timeMs = null;
+
+      if (timestampMsKey) {
+        const ts = toNumber(row[timestampMsKey]);
+        if (ts !== null) timeMs = ts;
       }
+
+      if (timeMs === null && timestampKey) {
+        const ts = toNumber(row[timestampKey]);
+        if (ts !== null) {
+          if (ts >= 1e10) timeMs = ts;
+          else if (ts >= 1e9) timeMs = ts * 1000;
+          else timeMs = ts * 1000;
+        }
+      }
+
+      if (timeMs === null && timestampSKey) {
+        const ts = toNumber(row[timestampSKey]);
+        if (ts !== null) timeMs = ts * 1000;
+      }
+
+      if (timeMs === null && dateKey && timeKey) {
+        const dateText = row[dateKey];
+        const timeText = row[timeKey];
+        if (dateText && timeText) {
+          const [day, month, year] = String(dateText).split("/");
+          const [hms, msText] = String(timeText).split(".");
+          const [hour, minute, second] = hms.split(":");
+          const ms = Number(msText || 0);
+          const dt = new Date(
+            Number(year),
+            Number(month) - 1,
+            Number(day),
+            Number(hour || 0),
+            Number(minute || 0),
+            Number(second || 0),
+            Number.isNaN(ms) ? 0 : ms,
+          );
+          if (!Number.isNaN(dt.getTime())) timeMs = dt.getTime();
+        }
+      }
+
+      if (timeMs === null && timeKey && !dateKey) {
+        timeMs = parseTimeToMs(row[timeKey]);
+      }
+
+      if (timeMs === null) return;
+
+      dataPoints.push({
+        timeMs,
+        accX: accXKey ? toNumber(row[accXKey]) : null,
+        accY: accYKey ? toNumber(row[accYKey]) : null,
+        accZ: accZKey ? toNumber(row[accZKey]) : null,
+        gyroX: gyroXKey ? toNumber(row[gyroXKey]) : null,
+        gyroY: gyroYKey ? toNumber(row[gyroYKey]) : null,
+        gyroZ: gyroZKey ? toNumber(row[gyroZKey]) : null,
+      });
     });
+
+    if (!dataPoints.length) return null;
+
+    dataPoints.sort((a, b) => a.timeMs - b.timeMs);
+    const rawTimesMs = dataPoints.map((d) => d.timeMs);
+    const t0 = rawTimesMs[0];
+    const times = rawTimesMs.map((t) => (t - t0) / 1000);
+
+    const accX = dataPoints.map((d) => d.accX ?? 0);
+    const accY = dataPoints.map((d) => d.accY ?? 0);
+    const accZ = dataPoints.map((d) => d.accZ ?? 0);
+    const gyroX = dataPoints.map((d) => d.gyroX ?? 0);
+    const gyroY = dataPoints.map((d) => d.gyroY ?? 0);
+    const gyroZ = dataPoints.map((d) => d.gyroZ ?? 0);
 
     const accMagnitude = accX.map((ax, i) => Math.sqrt(ax ** 2 + accY[i] ** 2 + accZ[i] ** 2));
     const gyroMagnitude = gyroX.map((gx, i) => Math.sqrt(gx ** 2 + gyroY[i] ** 2 + gyroZ[i] ** 2));
@@ -67,14 +267,14 @@ export default function SampleComparison() {
 
     if (sample.csvSaddleFile) {
       const csvText = await window.electronAPI.readFile(sample.csvSaddleFile);
-      const parsed = Papa.parse(csvText, { header: true, dynamicTyping: true });
-      data.saddle = parseCsvData(parsed.data);
+      const parsed = Papa.parse(csvText, { header: true, dynamicTyping: false, skipEmptyLines: true });
+      data.saddle = parseCsvData(parsed.data, parsed.meta.fields || []);
     }
 
     if (sample.csvRiderFile) {
       const csvText = await window.electronAPI.readFile(sample.csvRiderFile);
-      const parsed = Papa.parse(csvText, { header: true, dynamicTyping: true });
-      data.rider = parseCsvData(parsed.data);
+      const parsed = Papa.parse(csvText, { header: true, dynamicTyping: false, skipEmptyLines: true });
+      data.rider = parseCsvData(parsed.data, parsed.meta.fields || []);
     }
 
     if (sample.videoFile) {
