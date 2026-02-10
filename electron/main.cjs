@@ -503,6 +503,9 @@ ipcMain.handle("cloud:uploadSample", async (_event, {
     const uploadedFiles = [];
     let tempVideoPath = null; // pour cleanup éventuel
 
+    console.log(`[cloud:uploadSample] Starting upload for ${sampleId}`);
+    console.log(`[cloud:uploadSample] csvSaddlePath=${csvSaddlePath}, csvRiderPath=${csvRiderPath}, csvDataSaddle=${!!csvDataSaddle}, csvDataRider=${!!csvDataRider}`);
+
     // Upload CSV selle (contenu direct ou fichier)
     const saddleBuf = csvDataSaddle
       ? Buffer.from(csvDataSaddle, "utf-8")

@@ -953,6 +953,8 @@ const normalizePhaseEntry = (entry) => {
     extracted: entry.extracted === true,
     extractedAt: entry.extractedAt || null,
     extractedCsvPath: entry.extractedCsvPath || null,
+    extractedCsvSaddlePath: entry.extractedCsvSaddlePath || null,
+    extractedCsvRiderPath: entry.extractedCsvRiderPath || null,
     extractedVideoPath: entry.extractedVideoPath || null,
   };
 };
@@ -1531,6 +1533,30 @@ function PhaseIdentification() {
       return;
     }
 
+    // Fallback: si les chemins selle/cavalier ne sont pas sur la phase,
+    // essayer de les retrouver via la liste des fichiers extraits
+    let csvSaddlePath = phase.extractedCsvSaddlePath || null;
+    let csvRiderPath = phase.extractedCsvRiderPath || null;
+    const videoPath = phase.extractedVideoPath || null;
+
+    if (!csvSaddlePath || !csvRiderPath) {
+      // Chercher dans extractedFiles par correspondance de type/temps
+      const match = extractedFiles.find(ef =>
+        ef.phaseType === phase.phaseType &&
+        Math.abs((ef.startTime || 0) - phase.start) < 0.1 &&
+        Math.abs((ef.endTime || 0) - phase.end) < 0.1
+      );
+      if (match) {
+        if (!csvSaddlePath && match.csvSaddleFile) csvSaddlePath = match.csvSaddleFile;
+        if (!csvRiderPath && match.csvRiderFile) csvRiderPath = match.csvRiderFile;
+      }
+    }
+
+    if (!csvSaddlePath && !csvRiderPath) {
+      alert("Les fichiers CSV selle/cavalier n'ont pas été trouvés. Essayez de ré-extraire la phase.");
+      return;
+    }
+
     const phaseName = phaseUploadNames[phase.id] || getDefaultPhaseName(phase);
 
     setUploadingPhaseId(phase.id);
@@ -1543,10 +1569,9 @@ function PhaseIdentification() {
       const result = await window.electronAPI.cloudUploadSample({
         sampleId,
         name: phaseName,
-        // Utiliser les fichiers extraits (chemins sur disque)
-        csvSaddlePath: phase.extractedCsvSaddlePath || null,
-        csvRiderPath: phase.extractedCsvRiderPath || null,
-        videoPath: phase.extractedVideoPath || null,
+        csvSaddlePath,
+        csvRiderPath,
+        videoPath,
         metadata: {
           videoOffset: 0, // Les phases extraites sont déjà synchronisées
           csv2Offset: 0,
