@@ -8,7 +8,9 @@ const formatTime = (seconds) => {
   if (!Number.isFinite(seconds)) return "--:--";
   const minutes = Math.floor(seconds / 60);
   const secs = seconds - minutes * 60;
-  return `${String(minutes).padStart(2, "0")}:${secs.toFixed(2).padStart(5, "0")}`;
+  return `${String(minutes).padStart(2, "0")}:${secs
+    .toFixed(2)
+    .padStart(5, "0")}`;
 };
 
 const median = (values) => {
@@ -784,6 +786,30 @@ const deriveSyncInfo = (rawPath) => {
   };
 };
 
+const deriveVideoPhasesInfo = (rawPath) => {
+  if (!rawPath) return null;
+  const normalized = normalizeSamplePath(rawPath);
+  if (!normalized) return null;
+  const usesBackslash = rawPath.includes("\\");
+  const segments = normalized.split("/");
+  const fileName = segments[segments.length - 1] || "";
+  if (!fileName) return null;
+  const dotIndex = fileName.lastIndexOf(".");
+  const baseName = dotIndex > 0 ? fileName.slice(0, dotIndex) : fileName;
+  const directory = segments.slice(0, -1).join("/");
+  const phasesFilePath = directory
+    ? `${directory}/${baseName}.phases.json`
+    : `${baseName}.phases.json`;
+  const convertSlashes = (value) =>
+    usesBackslash ? value.replace(/\//g, "\\") : value;
+
+  return {
+    phasesFilePath: convertSlashes(phasesFilePath),
+    videoName: fileName,
+    baseName,
+  };
+};
+
 const extractSyncEntry = (content, sampleKey) => {
   if (!isPlainObject(content)) return null;
   if (isPlainObject(content.datasets) && content.datasets[sampleKey]) {
@@ -853,6 +879,19 @@ const readSyncEntry = async (samplePath) => {
   }
 };
 
+const readVideoPhases = async (videoPath) => {
+  if (!videoPath || !window.electronAPI?.readJsonFile) return null;
+  const info = deriveVideoPhasesInfo(videoPath);
+  if (!info?.phasesFilePath) return null;
+
+  try {
+    return await window.electronAPI.readJsonFile(info.phasesFilePath);
+  } catch (error) {
+    console.error("[freejump] Unable to read video phases:", error);
+    return null;
+  }
+};
+
 const writeSyncEntry = async (samplePath, payload) => {
   if (!samplePath || !payload) return;
   const api = window.electronAPI;
@@ -888,6 +927,29 @@ const writeSyncEntry = async (samplePath, payload) => {
       updatedAt: Date.now(),
     };
     await api.writeJsonFile(info.syncFilePath, nextContent);
+  });
+};
+
+const writeVideoPhases = async (videoPath, payload) => {
+  if (!videoPath || !payload) return;
+  const api = window.electronAPI;
+  if (!api?.writeJsonFile) return;
+  const info = deriveVideoPhasesInfo(videoPath);
+  if (!info?.phasesFilePath) return;
+
+  const nextContent = {
+    videoName: info.videoName,
+    videoPath,
+    annotations: Array.isArray(payload.annotations)
+      ? payload.annotations
+      : [],
+    offset: Number.isFinite(payload.offset) ? payload.offset : 0,
+    csv2Offset: Number.isFinite(payload.csv2Offset) ? payload.csv2Offset : 0,
+    updatedAt: Date.now(),
+  };
+
+  await enqueueSyncWrite(info.phasesFilePath, async () => {
+    await api.writeJsonFile(info.phasesFilePath, nextContent);
   });
 };
 
@@ -1661,22 +1723,32 @@ function PhaseIdentification() {
 
   // Sauvegarde automatique des métadonnées dans freejump.json (CSV / DAT principal)
   useEffect(() => {
-    if (!csvPath) return;
+    if (!csvPath || videoFilePath) return;
     writeSyncEntry(csvPath, {
       offset: videoOffset,
       annotations,
     });
-  }, [annotations, videoOffset, csvPath]);
+  }, [annotations, videoOffset, csvPath, videoFilePath]);
+
+  // Sauvegarde automatique des phases pour la vidéo
+  useEffect(() => {
+    if (!videoFilePath) return;
+    writeVideoPhases(videoFilePath, {
+      annotations,
+      offset: videoOffset,
+      csv2Offset,
+    });
+  }, [annotations, videoOffset, csv2Offset, videoFilePath]);
 
   // Sauvegarde automatique pour le second CSV (annotations, offset vidéo et offset entre CSV)
   useEffect(() => {
-    if (!csvPath2) return;
+    if (!csvPath2 || videoFilePath) return;
     writeSyncEntry(csvPath2, {
       offset: videoOffset2,
       annotations: annotations2,
       csv2Offset,
     });
-  }, [annotations2, videoOffset2, csvPath2, csv2Offset]);
+  }, [annotations2, videoOffset2, csvPath2, csv2Offset, videoFilePath]);
 
   const loadCsv = async () => {
     setError("");
@@ -1713,20 +1785,22 @@ function PhaseIdentification() {
         videoRef.current.currentTime = 0;
       }
 
-      // Charger les annotations et l'offset associés
-      const savedData = await readSyncEntry(filePath);
-      if (savedData?.annotations && Array.isArray(savedData.annotations)) {
-        setAnnotations(normalizePhases(savedData.annotations));
-        setVideoOffset(
-          typeof savedData.offset === "number" ? savedData.offset : 0,
-        );
-      } else if (Array.isArray(savedData)) {
-        // Ancien format (compatibilité)
-        setAnnotations(normalizePhases(savedData));
-        setVideoOffset(0);
-      } else {
-        setAnnotations([]);
-        setVideoOffset(0);
+      // Charger les annotations et l'offset associés (si aucune vidéo n'est active)
+      if (!videoFilePath) {
+        const savedData = await readSyncEntry(filePath);
+        if (savedData?.annotations && Array.isArray(savedData.annotations)) {
+          setAnnotations(normalizePhases(savedData.annotations));
+          setVideoOffset(
+            typeof savedData.offset === "number" ? savedData.offset : 0,
+          );
+        } else if (Array.isArray(savedData)) {
+          // Ancien format (compatibilité)
+          setAnnotations(normalizePhases(savedData));
+          setVideoOffset(0);
+        } else {
+          setAnnotations([]);
+          setVideoOffset(0);
+        }
       }
 
       // Pour les fichiers HSD, les timestamps bruts (rawTimesMs) sont utilisés directement
@@ -1770,25 +1844,27 @@ function PhaseIdentification() {
       setCsvPath2(filePath);
       setSeries2(parsed);
 
-      // Charger les annotations et les offsets associés
-      const savedData = await readSyncEntry(filePath);
-      if (savedData?.annotations && Array.isArray(savedData.annotations)) {
-        setAnnotations2(normalizePhases(savedData.annotations));
-        setVideoOffset2(
-          typeof savedData.offset === "number" ? savedData.offset : 0,
-        );
-        setCsv2Offset(
-          typeof savedData.csv2Offset === "number" ? savedData.csv2Offset : 0,
-        );
-      } else if (Array.isArray(savedData)) {
-        // Ancien format (compatibilité)
-        setAnnotations2(normalizePhases(savedData));
-        setVideoOffset2(0);
-        setCsv2Offset(0);
-      } else {
-        setAnnotations2([]);
-        setVideoOffset2(0);
-        setCsv2Offset(0);
+      // Charger les annotations et les offsets associés (si aucune vidéo n'est active)
+      if (!videoFilePath) {
+        const savedData = await readSyncEntry(filePath);
+        if (savedData?.annotations && Array.isArray(savedData.annotations)) {
+          setAnnotations2(normalizePhases(savedData.annotations));
+          setVideoOffset2(
+            typeof savedData.offset === "number" ? savedData.offset : 0,
+          );
+          setCsv2Offset(
+            typeof savedData.csv2Offset === "number" ? savedData.csv2Offset : 0,
+          );
+        } else if (Array.isArray(savedData)) {
+          // Ancien format (compatibilité)
+          setAnnotations2(normalizePhases(savedData));
+          setVideoOffset2(0);
+          setCsv2Offset(0);
+        } else {
+          setAnnotations2([]);
+          setVideoOffset2(0);
+          setCsv2Offset(0);
+        }
       }
 
       // Pour les fichiers HSD, les timestamps bruts (rawTimesMs) sont utilisés directement
@@ -1863,19 +1939,21 @@ function PhaseIdentification() {
       videoRef.current.currentTime = 0;
     }
 
-    // Charger les annotations et l'offset associés
-    const savedData = await readSyncEntry(folderPath);
-    if (savedData?.annotations && Array.isArray(savedData.annotations)) {
-      setAnnotations(normalizePhases(savedData.annotations));
-      setVideoOffset(
-        typeof savedData.offset === "number" ? savedData.offset : 0,
-      );
-    } else if (Array.isArray(savedData)) {
-      setAnnotations(normalizePhases(savedData));
-      setVideoOffset(0);
-    } else {
-      setAnnotations([]);
-      setVideoOffset(0);
+    // Charger les annotations et l'offset associés (si aucune vidéo n'est active)
+    if (!videoFilePath) {
+      const savedData = await readSyncEntry(folderPath);
+      if (savedData?.annotations && Array.isArray(savedData.annotations)) {
+        setAnnotations(normalizePhases(savedData.annotations));
+        setVideoOffset(
+          typeof savedData.offset === "number" ? savedData.offset : 0,
+        );
+      } else if (Array.isArray(savedData)) {
+        setAnnotations(normalizePhases(savedData));
+        setVideoOffset(0);
+      } else {
+        setAnnotations([]);
+        setVideoOffset(0);
+      }
     }
   };
 
@@ -1897,6 +1975,40 @@ function PhaseIdentification() {
       setVideoError("Impossible de créer une URL vidéo.");
       return;
     }
+
+    const seedAnnotations = annotations;
+    const seedOffset = videoOffset;
+    const seedCsv2Offset = csv2Offset;
+    const savedData = await readVideoPhases(filePath);
+    const savedAnnotations =
+      savedData?.annotations && Array.isArray(savedData.annotations)
+        ? savedData.annotations
+        : savedData?.phases && Array.isArray(savedData.phases)
+          ? savedData.phases
+          : Array.isArray(savedData)
+            ? savedData
+            : null;
+
+    if (savedAnnotations) {
+      setAnnotations(normalizePhases(savedAnnotations));
+      setVideoOffset(
+        typeof savedData?.offset === "number" ? savedData.offset : 0,
+      );
+      setCsv2Offset(
+        typeof savedData?.csv2Offset === "number" ? savedData.csv2Offset : 0,
+      );
+    } else {
+      const seededPayload = {
+        annotations: normalizePhases(seedAnnotations),
+        offset: Number.isFinite(seedOffset) ? seedOffset : 0,
+        csv2Offset: Number.isFinite(seedCsv2Offset) ? seedCsv2Offset : 0,
+      };
+      setAnnotations(seededPayload.annotations);
+      setVideoOffset(seededPayload.offset);
+      setCsv2Offset(seededPayload.csv2Offset);
+      await writeVideoPhases(filePath, seededPayload);
+    }
+
     setVideoPath(mediaUrl);
     setVideoFilePath(filePath); // Stocker le chemin réel
     setCurrentTime(0);
@@ -2471,6 +2583,13 @@ function PhaseIdentification() {
             >
               <button
                 className="primary"
+                onClick={loadVideo}
+                style={{ width: "100%", background: "#bab386", borderColor: "#bab386" }}
+              >
+                Charger une vidéo
+              </button>
+              <button
+                className="primary"
                 onClick={loadCsv}
                 style={{ width: "100%", background: "#8699ba", borderColor: "#8699ba" }}
               >
@@ -2482,13 +2601,6 @@ function PhaseIdentification() {
                 style={{ width: "100%", background: "#8699ba", borderColor: "#8699ba" }}
               >
                 Charger CSV cavalier
-              </button>
-              <button
-                className="primary"
-                onClick={loadVideo}
-                style={{ width: "100%", background: "#bab386", borderColor: "#bab386" }}
-              >
-                Charger une vidéo
               </button>
             </div>
             <div

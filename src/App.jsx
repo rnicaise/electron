@@ -1,6 +1,7 @@
 import { useState } from "react";
 import PhaseIdentification from "./PhaseIdentification";
 import SampleComparison from "./SampleComparison";
+import CloudSamples from "./CloudSamples";
 import freejumpLogo from "./assets/logo.svg";
 import "./App.css";
 
@@ -32,11 +33,19 @@ function App() {
         >
           Comparaison d'échantillons
         </button>
+        <div className="app-tabs-spacer" />
+        <button
+          className={`app-tab ${activeTab === "cloud" ? "active" : ""}`}
+          onClick={() => setActiveTab("cloud")}
+        >
+          Echantillons en ligne
+        </button>
       </div>
 
       <div className="app-tab-content">
         {activeTab === "phases" && <PhaseIdentification />}
         {activeTab === "comparison" && <SampleComparison />}
+        {activeTab === "cloud" && <CloudSamples />}
       </div>
     </div>
   );

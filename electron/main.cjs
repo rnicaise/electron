@@ -696,3 +696,22 @@ ipcMain.handle("cloud:deleteSample", async (_event, { sampleId }) => {
     return { success: false, error: error.message };
   }
 });
+
+// Renommer un echantillon du cloud
+ipcMain.handle("cloud:renameSample", async (_event, { sampleId, name }) => {
+  try {
+    if (!sampleId || !name) {
+      throw new Error("Missing sampleId or name");
+    }
+    const supabase = await getSupabase();
+    const { error } = await supabase
+      .from("samples")
+      .update({ name })
+      .eq("id", sampleId);
+    if (error) throw new Error(error.message);
+    return { success: true };
+  } catch (error) {
+    console.error("[cloud:renameSample] error:", error);
+    return { success: false, error: error.message };
+  }
+});

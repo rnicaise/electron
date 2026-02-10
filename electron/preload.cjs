@@ -18,4 +18,5 @@ contextBridge.exposeInMainWorld("electronAPI", {
   cloudListSamples: () => ipcRenderer.invoke("cloud:listSamples"),
   cloudDownloadSample: (opts) => ipcRenderer.invoke("cloud:downloadSample", opts),
   cloudDeleteSample: (opts) => ipcRenderer.invoke("cloud:deleteSample", opts),
+  cloudRenameSample: (opts) => ipcRenderer.invoke("cloud:renameSample", opts),
 });
