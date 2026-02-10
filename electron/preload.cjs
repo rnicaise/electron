@@ -12,4 +12,10 @@ contextBridge.exposeInMainWorld("electronAPI", {
   extractPhase: (options) => ipcRenderer.invoke("fs:extractPhase", options),
   listExtractedFiles: (csvPath) => ipcRenderer.invoke("fs:listExtractedFiles", csvPath),
   listSamples: () => ipcRenderer.invoke("fs:listSamples"),
+
+  // Cloud (Supabase)
+  cloudUploadSample: (opts) => ipcRenderer.invoke("cloud:uploadSample", opts),
+  cloudListSamples: () => ipcRenderer.invoke("cloud:listSamples"),
+  cloudDownloadSample: (opts) => ipcRenderer.invoke("cloud:downloadSample", opts),
+  cloudDeleteSample: (opts) => ipcRenderer.invoke("cloud:deleteSample", opts),
 });

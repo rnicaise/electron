@@ -1217,6 +1217,16 @@ function PhaseIdentification() {
   const [isLoading, setIsLoading] = useState(false);
   const [loadingMessage, setLoadingMessage] = useState("");
 
+  // États Cloud
+  const [cloudSamples, setCloudSamples] = useState([]);
+  const [cloudLoading, setCloudLoading] = useState(false);
+  const [cloudError, setCloudError] = useState("");
+  const [cloudSuccess, setCloudSuccess] = useState("");
+  // Noms éditables par phase pour l'upload cloud : { [phaseId]: string }
+  const [phaseUploadNames, setPhaseUploadNames] = useState({});
+  // Phase en cours d'upload (id)
+  const [uploadingPhaseId, setUploadingPhaseId] = useState(null);
+
   // États pour le filtre passe-bande
   const [bandpassEnabled, setBandpassEnabled] = useState(false);
   const [bandpassFreqMin, setBandpassFreqMin] = useState(0.5);
@@ -1512,6 +1522,58 @@ function PhaseIdentification() {
       console.error("Erreur extraction:", error);
       alert(`Erreur: ${error.message}`);
     }
+  };
+
+  // ─── Upload d'une phase individuelle vers le cloud ───
+  const uploadPhaseToCloud = async (phase) => {
+    if (!phase.extracted) {
+      alert("Vous devez d'abord extraire cette phase avant de l'envoyer vers le cloud.");
+      return;
+    }
+
+    const phaseName = phaseUploadNames[phase.id] || getDefaultPhaseName(phase);
+
+    setUploadingPhaseId(phase.id);
+    setCloudError("");
+    setCloudSuccess("");
+
+    try {
+      const sampleId = `phase_${Date.now()}_${phase.id}`;
+
+      const result = await window.electronAPI.cloudUploadSample({
+        sampleId,
+        name: phaseName,
+        // Utiliser les fichiers extraits (chemins sur disque)
+        csvSaddlePath: phase.extractedCsvSaddlePath || null,
+        csvRiderPath: phase.extractedCsvRiderPath || null,
+        videoPath: phase.extractedVideoPath || null,
+        metadata: {
+          videoOffset: 0, // Les phases extraites sont déjà synchronisées
+          csv2Offset: 0,
+          phases: [{ phaseType: phase.phaseType, start: phase.start, end: phase.end }],
+        },
+      });
+
+      if (result.success) {
+        setCloudSuccess(`☁️ "${phaseName}" uploadé (${result.files.length} fichiers)`);
+        // Rafraîchir la liste
+        const list = await window.electronAPI.cloudListSamples();
+        if (list.success) setCloudSamples(list.samples);
+      } else {
+        setCloudError(result.error);
+      }
+    } catch (e) {
+      setCloudError(e.message);
+    } finally {
+      setUploadingPhaseId(null);
+    }
+  };
+
+  // Génère un nom par défaut pour une phase
+  const getDefaultPhaseName = (phase) => {
+    const label = getPhaseLabel(phase.phaseType);
+    const dur = (phase.end - phase.start).toFixed(1);
+    return `${label} (${dur}s)`;
   };
 
   const savePhaseAnnotation = () => {
@@ -2880,11 +2942,165 @@ function PhaseIdentification() {
                         {isExtracted ? "✓ Ré-extraire" : "📦 Extraire"}
                       </span>
                     </div>
+                    {/* Upload cloud par phase – visible uniquement si extraite */}
+                    {isExtracted && (
+                      <div className="phase-cloud-upload" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="text"
+                          className="phase-upload-name"
+                          placeholder={getDefaultPhaseName(entry)}
+                          value={phaseUploadNames[entry.id] || ""}
+                          onChange={(e) =>
+                            setPhaseUploadNames((prev) => ({ ...prev, [entry.id]: e.target.value }))
+                          }
+                          onClick={(e) => e.stopPropagation()}
+                        />
+                        <button
+                          className="phase-upload-btn"
+                          disabled={uploadingPhaseId === entry.id || cloudLoading}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            uploadPhaseToCloud(entry);
+                          }}
+                          title="Envoyer cette phase vers le cloud"
+                        >
+                          {uploadingPhaseId === entry.id ? "⏳" : "☁️⬆"}
+                        </button>
+                      </div>
+                    )}
                     {entry.note && <p>{entry.note}</p>}
                   </div>
                 );
               })}
             </div>
+          </div>
+
+          {/* Section Cloud */}
+          <div className="panel-section">
+            <h2>☁️ Cloud</h2>
+
+            <p style={{ fontSize: "11px", color: "#8b95a7", margin: "0 0 8px 0" }}>
+              Utilisez le bouton ☁️⬆ sur chaque phase extraite pour l'envoyer vers le cloud.
+            </p>
+
+            {/* Refresh list */}
+            <button
+              className="ghost"
+              disabled={cloudLoading}
+              onClick={async () => {
+                setCloudLoading(true);
+                setCloudError("");
+                try {
+                  const list = await window.electronAPI.cloudListSamples();
+                  if (list.success) {
+                    setCloudSamples(list.samples);
+                  } else {
+                    setCloudError(list.error);
+                  }
+                } catch (e) {
+                  setCloudError(e.message);
+                } finally {
+                  setCloudLoading(false);
+                }
+              }}
+              style={{ width: "100%", marginBottom: "8px", fontSize: "12px" }}
+            >
+              🔄 Rafraîchir la liste
+            </button>
+
+            {cloudError && <div className="error" style={{ fontSize: "11px", marginBottom: "6px" }}>❌ {cloudError}</div>}
+            {cloudSuccess && <div style={{ fontSize: "11px", color: "#2bbf6a", marginBottom: "6px" }}>✅ {cloudSuccess}</div>}
+
+            {/* Liste des samples cloud */}
+            {cloudSamples.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "6px", maxHeight: "300px", overflowY: "auto" }}>
+                {cloudSamples.map((s) => (
+                  <div
+                    key={s.id}
+                    style={{
+                      background: "rgba(255,255,255,0.04)",
+                      borderRadius: "6px",
+                      padding: "8px 10px",
+                      fontSize: "11px",
+                      border: "1px solid rgba(255,255,255,0.08)",
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, color: "#cdd6e5", marginBottom: "4px" }}>{s.name}</div>
+                    <div style={{ color: "#8b95a7", fontSize: "10px", marginBottom: "6px" }}>
+                      {s.uploaded_at ? new Date(s.uploaded_at).toLocaleString("fr-FR") : ""}
+                      {s.has_saddle && " · selle"}
+                      {s.has_rider && " · cavalier"}
+                      {s.has_video && " · vidéo"}
+                    </div>
+                    <div style={{ display: "flex", gap: "6px" }}>
+                      <button
+                        className="ghost"
+                        style={{ flex: 1, fontSize: "10px", padding: "3px 6px" }}
+                        onClick={async () => {
+                          setCloudLoading(true);
+                          setCloudError("");
+                          try {
+                            const result = await window.electronAPI.cloudDownloadSample({ sampleId: s.id });
+                            if (result.success) {
+                              // Charger les fichiers téléchargés
+                              if (result.csvSaddlePath) {
+                                const text = await window.electronAPI.readFile(result.csvSaddlePath);
+                                const parsed = parseCsv(text);
+                                setSeries(parsed);
+                                setCsvPath(result.csvSaddlePath);
+                              }
+                              if (result.csvRiderPath) {
+                                const text = await window.electronAPI.readFile(result.csvRiderPath);
+                                const parsed = parseCsv(text);
+                                setSeries2(parsed);
+                                setCsvPath2(result.csvRiderPath);
+                              }
+                              if (result.videoPath) {
+                                const url = await window.electronAPI.toMediaUrl(result.videoPath);
+                                setVideoPath(url);
+                              }
+                              if (result.metadata) {
+                                if (result.metadata.video_offset) setVideoOffset(result.metadata.video_offset);
+                                if (result.metadata.csv2_offset) setCsv2Offset(result.metadata.csv2_offset);
+                                if (result.metadata.phases) setAnnotations(result.metadata.phases);
+                              }
+                              setCloudSuccess(`Téléchargé : ${s.name}`);
+                            } else {
+                              setCloudError(result.error);
+                            }
+                          } catch (e) {
+                            setCloudError(e.message);
+                          } finally {
+                            setCloudLoading(false);
+                          }
+                        }}
+                      >
+                        ⬇️ Télécharger
+                      </button>
+                      <button
+                        className="ghost"
+                        style={{ fontSize: "10px", padding: "3px 6px", color: "#ff4757" }}
+                        onClick={async () => {
+                          if (!confirm(`Supprimer "${s.name}" du cloud ?`)) return;
+                          setCloudLoading(true);
+                          try {
+                            await window.electronAPI.cloudDeleteSample({ sampleId: s.id });
+                            setCloudSamples((prev) => prev.filter((x) => x.id !== s.id));
+                            setCloudSuccess("Supprimé");
+                          } catch (e) {
+                            setCloudError(e.message);
+                          } finally {
+                            setCloudLoading(false);
+                          }
+                        }}
+                      >
+                        🗑
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </aside>
 

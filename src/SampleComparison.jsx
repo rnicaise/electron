@@ -72,13 +72,41 @@ export default function SampleComparison() {
   const leftVideoRef = useRef(null);
   const rightVideoRef = useRef(null);
 
-  // Charger la liste des samples au montage du composant
+  // Charger la liste des samples au montage du composant (local + cloud)
   useEffect(() => {
     async function loadSamples() {
       try {
-        const sampleList = await window.electronAPI.listSamples();
-        const completeSamples = sampleList.filter(s => s.csvSaddleFile && s.csvRiderFile);
-        setSamples(completeSamples);
+        // Samples locaux
+        const localList = await window.electronAPI.listSamples();
+        const localSamples = localList
+          .filter(s => s.csvSaddleFile || s.csvRiderFile)
+          .map(s => ({ ...s, source: "local", uid: `local_${s.baseName}` }));
+
+        // Samples cloud
+        let cloudSamples = [];
+        try {
+          const cloudResult = await window.electronAPI.cloudListSamples();
+          if (cloudResult.success && cloudResult.samples) {
+            cloudSamples = cloudResult.samples.map(s => ({
+              baseName: s.id,
+              displayName: s.name,
+              phaseType: null,
+              startTime: null,
+              endTime: null,
+              dateStr: s.uploaded_at ? new Date(s.uploaded_at).toLocaleString("fr-FR") : "",
+              csvSaddleFile: s.has_saddle ? "cloud" : null,
+              csvRiderFile: s.has_rider ? "cloud" : null,
+              videoFile: s.has_video ? "cloud" : null,
+              source: "cloud",
+              uid: `cloud_${s.id}`,
+              cloudId: s.id,
+            }));
+          }
+        } catch (e) {
+          console.warn("Cloud samples unavailable:", e.message);
+        }
+
+        setSamples([...localSamples, ...cloudSamples]);
       } catch (error) {
         console.error("Erreur lors du chargement des samples:", error);
       }
@@ -260,38 +288,62 @@ export default function SampleComparison() {
     return { times, accX, accY, accZ, gyroX, gyroY, gyroZ, accMagnitude, gyroMagnitude };
   };
 
-  // Charger les données d'un sample
+  // Charger les données d'un sample (local ou cloud)
   const loadSampleData = async (sample) => {
     if (!sample) return null;
     const data = { saddle: null, rider: null, video: null };
 
-    if (sample.csvSaddleFile) {
-      const csvText = await window.electronAPI.readFile(sample.csvSaddleFile);
-      const parsed = Papa.parse(csvText, { header: true, dynamicTyping: false, skipEmptyLines: true });
-      data.saddle = parseCsvData(parsed.data, parsed.meta.fields || []);
-    }
+    if (sample.source === "cloud") {
+      // Télécharger depuis le cloud
+      const result = await window.electronAPI.cloudDownloadSample({ sampleId: sample.cloudId });
+      if (!result.success) {
+        console.error("Cloud download failed:", result.error);
+        return null;
+      }
 
-    if (sample.csvRiderFile) {
-      const csvText = await window.electronAPI.readFile(sample.csvRiderFile);
-      const parsed = Papa.parse(csvText, { header: true, dynamicTyping: false, skipEmptyLines: true });
-      data.rider = parseCsvData(parsed.data, parsed.meta.fields || []);
-    }
+      if (result.csvSaddlePath) {
+        const csvText = await window.electronAPI.readFile(result.csvSaddlePath);
+        const parsed = Papa.parse(csvText, { header: true, dynamicTyping: false, skipEmptyLines: true });
+        data.saddle = parseCsvData(parsed.data, parsed.meta.fields || []);
+      }
+      if (result.csvRiderPath) {
+        const csvText = await window.electronAPI.readFile(result.csvRiderPath);
+        const parsed = Papa.parse(csvText, { header: true, dynamicTyping: false, skipEmptyLines: true });
+        data.rider = parseCsvData(parsed.data, parsed.meta.fields || []);
+      }
+      if (result.videoPath) {
+        data.video = await window.electronAPI.toMediaUrl(result.videoPath);
+      }
+    } else {
+      // Local
+      if (sample.csvSaddleFile) {
+        const csvText = await window.electronAPI.readFile(sample.csvSaddleFile);
+        const parsed = Papa.parse(csvText, { header: true, dynamicTyping: false, skipEmptyLines: true });
+        data.saddle = parseCsvData(parsed.data, parsed.meta.fields || []);
+      }
 
-    if (sample.videoFile) {
-      data.video = await window.electronAPI.toMediaUrl(sample.videoFile);
+      if (sample.csvRiderFile) {
+        const csvText = await window.electronAPI.readFile(sample.csvRiderFile);
+        const parsed = Papa.parse(csvText, { header: true, dynamicTyping: false, skipEmptyLines: true });
+        data.rider = parseCsvData(parsed.data, parsed.meta.fields || []);
+      }
+
+      if (sample.videoFile) {
+        data.video = await window.electronAPI.toMediaUrl(sample.videoFile);
+      }
     }
 
     return data;
   };
 
   const handleLeftSampleChange = async (e) => {
-    const baseName = e.target.value;
-    const sample = samples.find(s => s.baseName === baseName);
+    const uid = e.target.value;
+    const sample = samples.find(s => s.uid === uid);
     setLeftSample(sample);
     if (sample) {
       const data = await loadSampleData(sample);
       setLeftData(data);
-      setLeftVideoUrl(data.video);
+      setLeftVideoUrl(data?.video || null);
     } else {
       setLeftData(null);
       setLeftVideoUrl(null);
@@ -299,13 +351,13 @@ export default function SampleComparison() {
   };
 
   const handleRightSampleChange = async (e) => {
-    const baseName = e.target.value;
-    const sample = samples.find(s => s.baseName === baseName);
+    const uid = e.target.value;
+    const sample = samples.find(s => s.uid === uid);
     setRightSample(sample);
     if (sample) {
       const data = await loadSampleData(sample);
       setRightData(data);
-      setRightVideoUrl(data.video);
+      setRightVideoUrl(data?.video || null);
     } else {
       setRightData(null);
       setRightVideoUrl(null);
@@ -527,13 +579,26 @@ export default function SampleComparison() {
           <label style={{ display: "block", marginBottom: "6px", fontSize: "13px", color: "#8b95a7" }}>
             Sample Gauche (trait plein)
           </label>
-          <select value={leftSample?.baseName || ""} onChange={handleLeftSampleChange} style={selectStyle}>
+          <select value={leftSample?.uid || ""} onChange={handleLeftSampleChange} style={selectStyle}>
             <option value="">-- Sélectionner un sample --</option>
-            {samples.map(sample => (
-              <option key={sample.baseName} value={sample.baseName}>
-                {sample.dateStr ? `${sample.dateStr} - ` : ''}{sample.phaseType} ({sample.startTime?.toFixed(2)}s - {sample.endTime?.toFixed(2)}s)
-              </option>
-            ))}
+            {samples.filter(s => s.source === "local").length > 0 && (
+              <optgroup label="📁 Local">
+                {samples.filter(s => s.source === "local").map(sample => (
+                  <option key={sample.uid} value={sample.uid}>
+                    📁 {sample.dateStr ? `${sample.dateStr} - ` : ''}{sample.phaseType || sample.displayName} {sample.startTime != null ? `(${sample.startTime?.toFixed(2)}s - ${sample.endTime?.toFixed(2)}s)` : ''}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {samples.filter(s => s.source === "cloud").length > 0 && (
+              <optgroup label="☁️ Cloud">
+                {samples.filter(s => s.source === "cloud").map(sample => (
+                  <option key={sample.uid} value={sample.uid}>
+                    ☁️ {sample.dateStr ? `${sample.dateStr} - ` : ''}{sample.displayName || sample.baseName}
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </select>
         </div>
 
@@ -541,13 +606,26 @@ export default function SampleComparison() {
           <label style={{ display: "block", marginBottom: "6px", fontSize: "13px", color: "#8b95a7" }}>
             Sample Droit (trait pointillé)
           </label>
-          <select value={rightSample?.baseName || ""} onChange={handleRightSampleChange} style={selectStyle}>
+          <select value={rightSample?.uid || ""} onChange={handleRightSampleChange} style={selectStyle}>
             <option value="">-- Sélectionner un sample --</option>
-            {samples.map(sample => (
-              <option key={sample.baseName} value={sample.baseName}>
-                {sample.dateStr ? `${sample.dateStr} - ` : ''}{sample.phaseType} ({sample.startTime?.toFixed(2)}s - {sample.endTime?.toFixed(2)}s)
-              </option>
-            ))}
+            {samples.filter(s => s.source === "local").length > 0 && (
+              <optgroup label="📁 Local">
+                {samples.filter(s => s.source === "local").map(sample => (
+                  <option key={sample.uid} value={sample.uid}>
+                    📁 {sample.dateStr ? `${sample.dateStr} - ` : ''}{sample.phaseType || sample.displayName} {sample.startTime != null ? `(${sample.startTime?.toFixed(2)}s - ${sample.endTime?.toFixed(2)}s)` : ''}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {samples.filter(s => s.source === "cloud").length > 0 && (
+              <optgroup label="☁️ Cloud">
+                {samples.filter(s => s.source === "cloud").map(sample => (
+                  <option key={sample.uid} value={sample.uid}>
+                    ☁️ {sample.dateStr ? `${sample.dateStr} - ` : ''}{sample.displayName || sample.baseName}
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </select>
         </div>
       </div>

@@ -3,6 +3,7 @@ const path = require("node:path");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const { pathToFileURL } = require("node:url");
+const { getSupabase, BUCKET_NAME } = require("./supabase.cjs");
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -449,5 +450,246 @@ ipcMain.handle("fs:listSamples", async () => {
   } catch (error) {
     console.error("[fs:listSamples] error:", error);
     return [];
+  }
+});
+
+// ─── Supabase Cloud Handlers ───────────────────────────────────────────
+
+// Upload un échantillon complet (CSV selle, CSV cavalier, vidéo, métadonnées)
+// Upload une phase individuelle vers le cloud
+// Accepte soit des chemins fichiers (csvSaddlePath/csvRiderPath/videoPath)
+// soit du contenu CSV direct (csvDataSaddle/csvDataRider) pour les phases extraites à la volée
+const MAX_UPLOAD_SIZE = 50 * 1024 * 1024; // 50 MB (limite Supabase free)
+
+/**
+ * Compress a video with ffmpeg to stay under the Supabase upload limit.
+ * Returns the path to the compressed temp file, or null if ffmpeg unavailable.
+ */
+async function compressVideoForUpload(inputPath) {
+  const { spawn } = require("child_process");
+  const os = require("os");
+  const tmpPath = path.join(os.tmpdir(), `fj_upload_${Date.now()}.mp4`);
+
+  return new Promise((resolve) => {
+    const ffmpeg = spawn("ffmpeg", [
+      "-i", inputPath,
+      "-vf", "scale='min(1280,iw)':-2",   // max 720p width
+      "-c:v", "libx264",
+      "-preset", "fast",
+      "-crf", "28",                         // qualité correcte, taille réduite
+      "-c:a", "aac", "-b:a", "128k",
+      "-movflags", "+faststart",
+      "-y",                                 // overwrite
+      tmpPath,
+    ]);
+
+    ffmpeg.on("error", () => resolve(null));       // ffmpeg not found
+    ffmpeg.on("close", (code) => {
+      if (code === 0) resolve(tmpPath);
+      else resolve(null);
+    });
+  });
+}
+
+ipcMain.handle("cloud:uploadSample", async (_event, {
+  sampleId, name,
+  csvSaddlePath, csvRiderPath, videoPath,
+  csvDataSaddle, csvDataRider,
+  metadata,
+}) => {
+  try {
+    const supabase = await getSupabase();
+    const prefix = `${sampleId}/`;
+    const uploadedFiles = [];
+    let tempVideoPath = null; // pour cleanup éventuel
+
+    // Upload CSV selle (contenu direct ou fichier)
+    const saddleBuf = csvDataSaddle
+      ? Buffer.from(csvDataSaddle, "utf-8")
+      : csvSaddlePath ? await fsp.readFile(csvSaddlePath) : null;
+    if (saddleBuf) {
+      const fileName = `${prefix}selle.csv`;
+      const { error } = await supabase.storage.from(BUCKET_NAME).upload(fileName, saddleBuf, {
+        contentType: "text/csv",
+        upsert: true,
+      });
+      if (error) throw new Error(`Upload selle.csv: ${error.message}`);
+      uploadedFiles.push(fileName);
+    }
+
+    // Upload CSV cavalier (contenu direct ou fichier)
+    const riderBuf = csvDataRider
+      ? Buffer.from(csvDataRider, "utf-8")
+      : csvRiderPath ? await fsp.readFile(csvRiderPath) : null;
+    if (riderBuf) {
+      const fileName = `${prefix}cavalier.csv`;
+      const { error } = await supabase.storage.from(BUCKET_NAME).upload(fileName, riderBuf, {
+        contentType: "text/csv",
+        upsert: true,
+      });
+      if (error) throw new Error(`Upload cavalier.csv: ${error.message}`);
+      uploadedFiles.push(fileName);
+    }
+
+    // Upload vidéo — compresser si trop grosse
+    if (videoPath) {
+      let videoBufPath = videoPath;
+      const stat = await fsp.stat(videoPath);
+      console.log(`[cloud] Video size: ${(stat.size / 1024 / 1024).toFixed(1)} MB`);
+
+      if (stat.size > MAX_UPLOAD_SIZE) {
+        console.log("[cloud] Video exceeds limit, compressing with ffmpeg...");
+        const compressed = await compressVideoForUpload(videoPath);
+        if (compressed) {
+          const compStat = await fsp.stat(compressed);
+          console.log(`[cloud] Compressed: ${(compStat.size / 1024 / 1024).toFixed(1)} MB`);
+          if (compStat.size <= MAX_UPLOAD_SIZE) {
+            videoBufPath = compressed;
+            tempVideoPath = compressed;
+          } else {
+            // Même compressé c'est trop gros → cleanup & skip
+            await fsp.unlink(compressed).catch(() => {});
+            console.warn("[cloud] Compressed video still too large, skipping video upload");
+            videoBufPath = null;
+          }
+        } else {
+          console.warn("[cloud] ffmpeg unavailable, skipping large video upload");
+          videoBufPath = null;
+        }
+      }
+
+      if (videoBufPath) {
+        const buf = await fsp.readFile(videoBufPath);
+        const fileName = `${prefix}video.mp4`;
+        const { error } = await supabase.storage.from(BUCKET_NAME).upload(fileName, buf, {
+          contentType: "video/mp4",
+          upsert: true,
+        });
+        if (error) throw new Error(`Upload video: ${error.message}`);
+        uploadedFiles.push(fileName);
+      }
+
+      // Cleanup temp file
+      if (tempVideoPath) {
+        await fsp.unlink(tempVideoPath).catch(() => {});
+      }
+    }
+
+    // Insérer/mettre à jour les métadonnées dans la table
+    const { error: dbError } = await supabase.from("samples").upsert({
+      id: sampleId,
+      name: name || sampleId,
+      video_offset: metadata?.videoOffset || 0,
+      csv2_offset: metadata?.csv2Offset || 0,
+      phases: metadata?.phases || [],
+      has_saddle: !!saddleBuf,
+      has_rider: !!riderBuf,
+      has_video: !!videoPath,
+      uploaded_at: new Date().toISOString(),
+    }, { onConflict: "id" });
+
+    if (dbError) throw new Error(`DB upsert: ${dbError.message}`);
+
+    console.log(`[cloud:uploadSample] Uploaded ${uploadedFiles.length} files for ${sampleId}`);
+    return { success: true, files: uploadedFiles };
+  } catch (error) {
+    console.error("[cloud:uploadSample] error:", error);
+    return { success: false, error: error.message };
+  }
+});
+
+// Lister les échantillons en ligne
+ipcMain.handle("cloud:listSamples", async () => {
+  try {
+    const supabase = await getSupabase();
+    const { data, error } = await supabase
+      .from("samples")
+      .select("*")
+      .order("uploaded_at", { ascending: false });
+
+    if (error) throw new Error(error.message);
+    return { success: true, samples: data || [] };
+  } catch (error) {
+    console.error("[cloud:listSamples] error:", error);
+    return { success: false, error: error.message, samples: [] };
+  }
+});
+
+// Télécharger un échantillon depuis le cloud vers un dossier local
+ipcMain.handle("cloud:downloadSample", async (_event, { sampleId }) => {
+  try {
+    const supabase = await getSupabase();
+
+    // Créer le dossier local
+    const projectRoot = app.isPackaged ? path.dirname(app.getPath("exe")) : path.join(__dirname, "..");
+    const localDir = path.join(projectRoot, "data", "cloud", sampleId);
+    await fsp.mkdir(localDir, { recursive: true });
+
+    // Lister les fichiers dans le bucket pour ce sample
+    const { data: fileList, error: listError } = await supabase.storage
+      .from(BUCKET_NAME)
+      .list(sampleId);
+
+    if (listError) throw new Error(listError.message);
+
+    const downloaded = {};
+    for (const file of fileList || []) {
+      const remotePath = `${sampleId}/${file.name}`;
+      const { data, error } = await supabase.storage
+        .from(BUCKET_NAME)
+        .download(remotePath);
+
+      if (error) {
+        console.warn(`[cloud:downloadSample] skip ${remotePath}: ${error.message}`);
+        continue;
+      }
+
+      const localPath = path.join(localDir, file.name);
+      const arrayBuf = await data.arrayBuffer();
+      await fsp.writeFile(localPath, Buffer.from(arrayBuf));
+
+      if (file.name === "selle.csv") downloaded.csvSaddlePath = localPath;
+      else if (file.name === "cavalier.csv") downloaded.csvRiderPath = localPath;
+      else if (file.name.startsWith("video")) downloaded.videoPath = localPath;
+    }
+
+    // Récupérer les métadonnées
+    const { data: meta } = await supabase
+      .from("samples")
+      .select("*")
+      .eq("id", sampleId)
+      .single();
+
+    console.log(`[cloud:downloadSample] Downloaded ${Object.keys(downloaded).length} files for ${sampleId}`);
+    return { success: true, ...downloaded, metadata: meta };
+  } catch (error) {
+    console.error("[cloud:downloadSample] error:", error);
+    return { success: false, error: error.message };
+  }
+});
+
+// Supprimer un échantillon du cloud
+ipcMain.handle("cloud:deleteSample", async (_event, { sampleId }) => {
+  try {
+    const supabase = await getSupabase();
+
+    // Lister et supprimer les fichiers du storage
+    const { data: fileList } = await supabase.storage
+      .from(BUCKET_NAME)
+      .list(sampleId);
+
+    if (fileList && fileList.length > 0) {
+      const filePaths = fileList.map(f => `${sampleId}/${f.name}`);
+      await supabase.storage.from(BUCKET_NAME).remove(filePaths);
+    }
+
+    // Supprimer les métadonnées
+    const { error } = await supabase.from("samples").delete().eq("id", sampleId);
+    if (error) throw new Error(error.message);
+
+    return { success: true };
+  } catch (error) {
+    console.error("[cloud:deleteSample] error:", error);
+    return { success: false, error: error.message };
   }
 });

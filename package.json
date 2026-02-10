@@ -13,6 +13,7 @@
     "lint": "eslint ."
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.95.3",
     "papaparse": "^5.5.3",
     "plotly.js-dist-min": "^3.3.1",
     "react": "^19.2.0",
