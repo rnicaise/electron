@@ -1,0 +1,629 @@
+import { useEffect, useMemo, useState } from "react";
+import Plot from "react-plotly.js";
+import Papa from "papaparse";
+
+const STEPS = [
+  "1. Signaux bruts + passe-bande",
+  "2. Étape à définir",
+  "3. Étape à définir",
+  "4. Étape à définir",
+  "5. Étape à définir",
+  "6. Étape à définir",
+  "7. Étape à définir",
+];
+
+const normalizeFieldKey = (value) =>
+  String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, "")
+    .replace(/[^a-z0-9_]/g, "");
+
+const resolveKey = (fields, candidates) => {
+  if (!fields) return null;
+  const directMatch = candidates.find((key) => fields.includes(key));
+  if (directMatch) return directMatch;
+  const normalizedFields = fields.map((field) => ({ raw: field, norm: normalizeFieldKey(field) }));
+  const normalizedCandidates = candidates.map((key) => normalizeFieldKey(key));
+  const match = normalizedFields.find((field) => normalizedCandidates.includes(field.norm));
+  return match ? match.raw : null;
+};
+
+const toNumber = (value) => {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  const cleaned = String(value).trim().replace(/\s+/g, "").replace(",", ".");
+  const num = Number(cleaned);
+  return Number.isNaN(num) ? null : num;
+};
+
+const parseTimeToMs = (value) => {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value * 1000 : null;
+  const text = String(value).trim();
+  if (!text) return null;
+  const numeric = Number(text.replace(",", "."));
+  if (!Number.isNaN(numeric)) return numeric * 1000;
+  if (!text.includes(":")) return null;
+  const parts = text.split(":");
+  if (parts.length < 2 || parts.length > 3) return null;
+  const secondsText = parts.pop();
+  const minutesText = parts.pop();
+  const hoursText = parts.length ? parts.pop() : "0";
+  const seconds = Number(String(secondsText).replace(",", "."));
+  const minutes = Number(minutesText);
+  const hours = Number(hoursText);
+  if ([seconds, minutes, hours].some((v) => Number.isNaN(v))) return null;
+  return (hours * 3600 + minutes * 60 + seconds) * 1000;
+};
+
+const median = (values) => {
+  if (!values?.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+};
+
+const normalizeSamplePath = (rawPath = "") => {
+  if (typeof rawPath !== "string" || rawPath.length === 0) return "";
+  const replaced = rawPath.replace(/\\/g, "/");
+  if (replaced.length <= 1) return replaced;
+  return replaced.replace(/\/+$/, "");
+};
+
+const deriveSyncInfo = (rawPath) => {
+  if (!rawPath) return null;
+  const normalized = normalizeSamplePath(rawPath);
+  if (!normalized) return null;
+  const usesBackslash = rawPath.includes("\\");
+  const isCsv = /\.csv$/i.test(normalized);
+  const segments = normalized.split("/");
+  const sampleKey = segments[segments.length - 1] || normalized;
+  const directory = isCsv ? segments.slice(0, -1).join("/") : normalized;
+  const syncNormalized = directory ? `${directory}/freejump.json` : "freejump.json";
+  const legacyNormalized = isCsv
+    ? normalized.replace(/\.csv$/i, ".json")
+    : `${normalized}/annotations.json`;
+  const convertSlashes = (value) => (usesBackslash ? value.replace(/\//g, "\\") : value);
+
+  return {
+    sampleKey,
+    syncFilePath: convertSlashes(syncNormalized),
+    legacyPath: convertSlashes(legacyNormalized),
+  };
+};
+
+const extractSyncEntry = (content, sampleKey) => {
+  if (!content || typeof content !== "object" || Array.isArray(content)) return null;
+  if (content.datasets && typeof content.datasets === "object" && content.datasets[sampleKey]) {
+    return content.datasets[sampleKey];
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(content, "annotations") ||
+    Object.prototype.hasOwnProperty.call(content, "offset") ||
+    Object.prototype.hasOwnProperty.call(content, "csv2Offset")
+  ) {
+    return content;
+  }
+  return null;
+};
+
+const readSyncEntry = async (samplePath) => {
+  if (!samplePath || !window.electronAPI?.readJsonFile) return null;
+  const info = deriveSyncInfo(samplePath);
+  if (!info) return null;
+
+  try {
+    const syncContent = await window.electronAPI.readJsonFile(info.syncFilePath);
+    const entry = extractSyncEntry(syncContent, info.sampleKey);
+    if (entry) return entry;
+  } catch {
+    // ignore
+  }
+
+  if (!info.legacyPath) return null;
+  try {
+    return await window.electronAPI.readJsonFile(info.legacyPath);
+  } catch {
+    return null;
+  }
+};
+
+const parseCsvData = (text) => {
+  const parsed = Papa.parse(text, { header: true, dynamicTyping: false, skipEmptyLines: true });
+  const rows = parsed.data || [];
+  const fields = parsed.meta.fields || [];
+
+  const timestampMsKey = resolveKey(fields, ["timestamp_ms", "timestamp(ms)", "timestamp[ms]", "ts_ms", "time_ms"]);
+  const timestampKey = resolveKey(fields, ["timestamp"]);
+  const timestampSKey = resolveKey(fields, ["timestamp_s", "timestamp(s)", "timestamp[sec]", "time_s", "time(s)", "time_sec", "elapsed_time", "elapsedtime", "seconds", "sec", "s", "time", "t"]);
+  const dateKey = resolveKey(fields, ["dd/mm/yyyy", "date"]);
+  const timeKey = resolveKey(fields, ["hh:mm:ss.ms", "time"]);
+
+  const accXKey = resolveKey(fields, ["acc_x_mg", "IMU accX[mg]", "accX[mg]", "accx", "acc_x", "accxmg", "accx(g)", "accx[g]", "ax"]);
+  const accYKey = resolveKey(fields, ["acc_y_mg", "IMU accY[mg]", "accY[mg]", "accy", "acc_y", "accymg", "accy(g)", "accy[g]", "ay"]);
+  const accZKey = resolveKey(fields, ["acc_z_mg", "accZ[mg]", "accz", "acc_z", "acczmg", "accz(g)", "accz[g]", "az"]);
+  const gyroXKey = resolveKey(fields, ["gyro_x_mdps", "gyroX[mdps]", "gyrox", "gyro_x", "gyroxmdps", "gyrox(dps)", "gyrox[dps]", "gx"]);
+  const gyroYKey = resolveKey(fields, ["gyro_y_mdps", "gyroY[mdps]", "gyroy", "gyro_y", "gyroymdps", "gyroy(dps)", "gyroy[dps]", "gy"]);
+  const gyroZKey = resolveKey(fields, ["gyro_z_mdps", "gyroZ[mdps]", "gyroz", "gyro_z", "gyrozmdps", "gyroz(dps)", "gyroz[dps]", "gz"]);
+
+  const points = [];
+  rows.forEach((row) => {
+    let timeMs = null;
+    if (timestampMsKey) {
+      const ts = toNumber(row[timestampMsKey]);
+      if (ts !== null) timeMs = ts;
+    }
+    if (timeMs === null && timestampKey) {
+      const ts = toNumber(row[timestampKey]);
+      if (ts !== null) timeMs = ts >= 1e10 ? ts : ts * 1000;
+    }
+    if (timeMs === null && timestampSKey) {
+      const ts = toNumber(row[timestampSKey]);
+      if (ts !== null) timeMs = ts * 1000;
+    }
+    if (timeMs === null && dateKey && timeKey) {
+      const dateText = row[dateKey];
+      const timeText = row[timeKey];
+      if (dateText && timeText) {
+        const [day, month, year] = String(dateText).split("/");
+        const [hms, msText] = String(timeText).split(".");
+        const [hour, minute, second] = hms.split(":");
+        const dt = new Date(Number(year), Number(month) - 1, Number(day), Number(hour || 0), Number(minute || 0), Number(second || 0), Number(msText || 0));
+        if (!Number.isNaN(dt.getTime())) timeMs = dt.getTime();
+      }
+    }
+    if (timeMs === null && timeKey && !dateKey) timeMs = parseTimeToMs(row[timeKey]);
+    if (timeMs === null) return;
+
+    points.push({
+      timeMs,
+      accX: accXKey ? toNumber(row[accXKey]) : null,
+      accY: accYKey ? toNumber(row[accYKey]) : null,
+      accZ: accZKey ? toNumber(row[accZKey]) : null,
+      gyroX: gyroXKey ? toNumber(row[gyroXKey]) : null,
+      gyroY: gyroYKey ? toNumber(row[gyroYKey]) : null,
+      gyroZ: gyroZKey ? toNumber(row[gyroZKey]) : null,
+    });
+  });
+
+  if (!points.length) return null;
+  points.sort((a, b) => a.timeMs - b.timeMs);
+  const t0 = points[0].timeMs;
+  const times = points.map((p) => (p.timeMs - t0) / 1000);
+
+  const accX = points.map((p) => p.accX ?? 0);
+  const accY = points.map((p) => p.accY ?? 0);
+  const accZ = points.map((p) => p.accZ ?? 0);
+  const gyroX = points.map((p) => p.gyroX ?? 0);
+  const gyroY = points.map((p) => p.gyroY ?? 0);
+  const gyroZ = points.map((p) => p.gyroZ ?? 0);
+
+  const magnitude = accX.map((ax, i) => Math.sqrt(ax ** 2 + accY[i] ** 2 + accZ[i] ** 2));
+  const magnitudeGyro = gyroX.map((gx, i) => Math.sqrt(gx ** 2 + gyroY[i] ** 2 + gyroZ[i] ** 2));
+
+  const dt = times.slice(1).map((t, i) => t - times[i]).filter((v) => Number.isFinite(v) && v > 0);
+  const sampleRate = dt.length ? 1 / (median(dt) || 1) : null;
+
+  return { times, accX, accY, accZ, gyroX, gyroY, gyroZ, magnitude, magnitudeGyro, sampleRate };
+};
+
+const applyBandpassFilter = (signal, sampleRate, freqMin, freqMax) => {
+  if (!signal?.length || !sampleRate || sampleRate <= 0) return signal || [];
+  if (freqMin <= 0 || freqMax <= freqMin || freqMax >= sampleRate / 2) return signal;
+
+  const n = signal.length;
+  const windowSizeHigh = Math.max(1, Math.round(sampleRate / freqMin));
+  const windowSizeLow = Math.max(1, Math.round(sampleRate / freqMax));
+
+  const highPass = new Array(n);
+  const lowPass = new Array(n);
+
+  let sumHigh = 0;
+  const halfHigh = Math.floor(windowSizeHigh / 2);
+  for (let i = 0; i < Math.min(windowSizeHigh, n); i += 1) sumHigh += signal[i];
+
+  for (let i = 0; i < n; i += 1) {
+    const left = i - halfHigh;
+    const right = i + halfHigh;
+    if (left > 0) sumHigh -= signal[left - 1] || 0;
+    if (right < n - 1) sumHigh += signal[right] || 0;
+    const currentWindow = Math.min(windowSizeHigh, Math.max(1, right - Math.max(0, left) + 1));
+    const avg = sumHigh / currentWindow;
+    highPass[i] = signal[i] - avg;
+  }
+
+  let sumLow = 0;
+  const halfLow = Math.floor(windowSizeLow / 2);
+  for (let i = 0; i < Math.min(windowSizeLow, n); i += 1) sumLow += highPass[i] || 0;
+
+  for (let i = 0; i < n; i += 1) {
+    const left = i - halfLow;
+    const right = i + halfLow;
+    if (left > 0) sumLow -= highPass[left - 1] || 0;
+    if (right < n - 1) sumLow += highPass[right] || 0;
+    const currentWindow = Math.min(windowSizeLow, Math.max(1, right - Math.max(0, left) + 1));
+    lowPass[i] = sumLow / currentWindow;
+  }
+
+  return lowPass;
+};
+
+const toDate = (seconds) => new Date(seconds * 1000);
+
+export default function AnalyseAdhoc() {
+  const [samples, setSamples] = useState([]);
+  const [selectedUid, setSelectedUid] = useState("");
+  const [activeStep, setActiveStep] = useState(0);
+
+  const [riderData, setRiderData] = useState(null);
+  const [saddleData, setSaddleData] = useState(null);
+  const [videoUrl, setVideoUrl] = useState("");
+  const [riderPath, setRiderPath] = useState("");
+  const [saddlePath, setSaddlePath] = useState("");
+  const [videoPath, setVideoPath] = useState("");
+  const [csvOffsetSec, setCsvOffsetSec] = useState(0);
+  const [syncInfo, setSyncInfo] = useState("");
+
+  const [filterEnabled, setFilterEnabled] = useState(true);
+  const [freqMin, setFreqMin] = useState(0.5);
+  const [freqMax, setFreqMax] = useState(12);
+  const [selectedAxis, setSelectedAxis] = useState("x");
+
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const applySyncOffsetFromPaths = async (saddleCsvPath, riderCsvPath) => {
+    const saddleSync = await readSyncEntry(saddleCsvPath);
+    const riderSync = await readSyncEntry(riderCsvPath);
+
+    if (Number.isFinite(saddleSync?.csv2Offset)) {
+      setCsvOffsetSec(saddleSync.csv2Offset);
+      setSyncInfo(`Recalage JSON: csv2Offset=${saddleSync.csv2Offset.toFixed(3)}s (depuis selle)`);
+      return;
+    }
+    if (Number.isFinite(riderSync?.csv2Offset)) {
+      setCsvOffsetSec(riderSync.csv2Offset);
+      setSyncInfo(`Recalage JSON: csv2Offset=${riderSync.csv2Offset.toFixed(3)}s (depuis cavalier)`);
+      return;
+    }
+
+    if (Number.isFinite(saddleSync?.offset) && Number.isFinite(riderSync?.offset)) {
+      const delta = riderSync.offset - saddleSync.offset;
+      setCsvOffsetSec(delta);
+      setSyncInfo(`Recalage JSON: delta(offset rider-saddle)=${delta.toFixed(3)}s`);
+      return;
+    }
+
+    setCsvOffsetSec(0);
+    setSyncInfo("Aucun recalage JSON trouvé (offset = 0s)");
+  };
+
+  useEffect(() => {
+    async function loadSamples() {
+      try {
+        const localList = await window.electronAPI.listSamples();
+        const localSamples = localList
+          .filter((s) => s.csvSaddleFile || s.csvRiderFile)
+          .map((s) => ({ ...s, source: "local", uid: `local_${s.baseName}` }));
+
+        let cloudSamples = [];
+        try {
+          const cloudResult = await window.electronAPI.cloudListSamples();
+          if (cloudResult.success && cloudResult.samples) {
+            cloudSamples = cloudResult.samples.map((s) => ({
+              baseName: s.id,
+              displayName: s.name,
+              dateStr: s.uploaded_at ? new Date(s.uploaded_at).toLocaleString("fr-FR") : "",
+              source: "cloud",
+              uid: `cloud_${s.id}`,
+              cloudId: s.id,
+            }));
+          }
+        } catch {
+          // cloud optionnelle
+        }
+
+        setSamples([...localSamples, ...cloudSamples]);
+      } catch (e) {
+        setError(`Impossible de charger les samples: ${e.message}`);
+      }
+    }
+
+    loadSamples();
+  }, []);
+
+  const loadFromSample = async () => {
+    const sample = samples.find((s) => s.uid === selectedUid);
+    if (!sample) return;
+
+    setLoading(true);
+    setError("");
+    try {
+      let riderCsvPath = sample.csvRiderFile || null;
+      let saddleCsvPath = sample.csvSaddleFile || null;
+      let resolvedVideo = sample.videoFile || null;
+
+      if (sample.source === "cloud") {
+        const dl = await window.electronAPI.cloudDownloadSample({ sampleId: sample.cloudId });
+        if (!dl.success) throw new Error(dl.error || "Téléchargement cloud impossible");
+        riderCsvPath = dl.csvRiderPath || riderCsvPath;
+        saddleCsvPath = dl.csvSaddlePath || saddleCsvPath;
+        resolvedVideo = dl.videoPath || resolvedVideo;
+      }
+
+      if (!riderCsvPath || !saddleCsvPath) {
+        throw new Error("Le sample doit contenir au minimum un CSV cavalier et un CSV selle.");
+      }
+
+      const riderText = await window.electronAPI.readFile(riderCsvPath);
+      const saddleText = await window.electronAPI.readFile(saddleCsvPath);
+      const parsedRider = parseCsvData(riderText);
+      const parsedSaddle = parseCsvData(saddleText);
+      if (!parsedRider || !parsedSaddle) throw new Error("Parsing CSV impossible.");
+
+      setRiderData(parsedRider);
+      setSaddleData(parsedSaddle);
+      setRiderPath(riderCsvPath);
+      setSaddlePath(saddleCsvPath);
+      await applySyncOffsetFromPaths(saddleCsvPath, riderCsvPath);
+
+      if (resolvedVideo) {
+        const mediaUrl = await window.electronAPI.toMediaUrl(resolvedVideo);
+        setVideoUrl(mediaUrl || "");
+        setVideoPath(resolvedVideo);
+      }
+    } catch (e) {
+      setError(e.message || "Erreur chargement sample");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadManualCsv = async (target) => {
+    setError("");
+    try {
+      const filePath = await window.electronAPI.openCsv();
+      if (!filePath) return;
+      const text = await window.electronAPI.readFile(filePath);
+      const parsed = parseCsvData(text);
+      if (!parsed) throw new Error("CSV invalide");
+      if (target === "rider") {
+        setRiderData(parsed);
+        setRiderPath(filePath);
+        if (saddlePath) {
+          await applySyncOffsetFromPaths(saddlePath, filePath);
+        }
+      } else {
+        setSaddleData(parsed);
+        setSaddlePath(filePath);
+        if (riderPath) {
+          await applySyncOffsetFromPaths(filePath, riderPath);
+        }
+      }
+    } catch (e) {
+      setError(e.message || "Erreur import CSV");
+    }
+  };
+
+  const loadManualVideo = async () => {
+    setError("");
+    try {
+      const filePath = await window.electronAPI.openVideo();
+      if (!filePath) return;
+      const mediaUrl = await window.electronAPI.toMediaUrl(filePath);
+      setVideoPath(filePath);
+      setVideoUrl(mediaUrl || "");
+    } catch (e) {
+      setError(e.message || "Erreur chargement vidéo");
+    }
+  };
+
+  const filtered = useMemo(() => {
+    if (!riderData || !saddleData) return null;
+
+    const riderRate = riderData.sampleRate || 100;
+    const saddleRate = saddleData.sampleRate || 100;
+
+    const axisKey = selectedAxis === "y" ? "accY" : selectedAxis === "z" ? "accZ" : "accX";
+    const riderAxisRaw = riderData[axisKey] || [];
+    const saddleAxisRaw = saddleData[axisKey] || [];
+
+    const riderAcc = filterEnabled ? applyBandpassFilter(riderAxisRaw, riderRate, freqMin, freqMax) : riderAxisRaw;
+    const saddleAcc = filterEnabled ? applyBandpassFilter(saddleAxisRaw, saddleRate, freqMin, freqMax) : saddleAxisRaw;
+
+    return { riderAcc, saddleAcc };
+  }, [riderData, saddleData, filterEnabled, freqMin, freqMax, selectedAxis]);
+
+  const baseLayout = {
+    paper_bgcolor: "#0f1419",
+    plot_bgcolor: "#0f1419",
+    font: { color: "#e8edf8" },
+    margin: { l: 55, r: 45, t: 40, b: 40 },
+    height: 300,
+    legend: { orientation: "h", y: 1.1 },
+    xaxis: { type: "date", gridcolor: "#2a3042" },
+    yaxis: { gridcolor: "#2a3042" },
+  };
+
+  const selectStyle = {
+    width: "100%",
+    padding: "8px 12px",
+    background: "#1a1f2e",
+    border: "1px solid #2a3042",
+    borderRadius: "6px",
+    color: "#e8edf8",
+    fontSize: "14px",
+  };
+
+  const hasStep1Data = riderData && saddleData;
+  const riderTimesAligned = useMemo(
+    () => (riderData?.times || []).map((t) => t + csvOffsetSec),
+    [riderData, csvOffsetSec],
+  );
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "12px", padding: "12px", overflow: "auto", height: "100%" }}>
+      <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: "12px" }}>
+        <div style={{ background: "#0f1419", borderRadius: "8px", padding: "12px" }}>
+          <div style={{ fontSize: "13px", color: "#8b95a7", marginBottom: "6px" }}>Choisir un sample (spider)</div>
+          <div style={{ display: "flex", gap: "8px" }}>
+            <select value={selectedUid} onChange={(e) => setSelectedUid(e.target.value)} style={selectStyle}>
+              <option value="">-- Sélectionner un sample --</option>
+              {samples.filter((s) => s.source === "local").length > 0 && (
+                <optgroup label="📁 Local">
+                  {samples.filter((s) => s.source === "local").map((sample) => (
+                    <option key={sample.uid} value={sample.uid}>
+                      📁 {sample.dateStr ? `${sample.dateStr} - ` : ""}{sample.phaseType || sample.displayName || sample.baseName}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {samples.filter((s) => s.source === "cloud").length > 0 && (
+                <optgroup label="☁️ Cloud">
+                  {samples.filter((s) => s.source === "cloud").map((sample) => (
+                    <option key={sample.uid} value={sample.uid}>
+                      ☁️ {sample.dateStr ? `${sample.dateStr} - ` : ""}{sample.displayName || sample.baseName}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+            <button
+              type="button"
+              onClick={loadFromSample}
+              disabled={!selectedUid || loading}
+              style={{ padding: "8px 14px", borderRadius: "6px", border: "1px solid #2a3042", background: !selectedUid || loading ? "#1a1f2e" : "#2f8cff", color: "#e8edf8", cursor: !selectedUid || loading ? "not-allowed" : "pointer" }}
+            >
+              {loading ? "Chargement..." : "Charger"}
+            </button>
+          </div>
+        </div>
+
+        <div style={{ background: "#0f1419", borderRadius: "8px", padding: "12px" }}>
+          <div style={{ fontSize: "13px", color: "#8b95a7", marginBottom: "6px" }}>Import manuel</div>
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+            <button type="button" onClick={() => loadManualCsv("saddle")} style={{ padding: "8px 10px", borderRadius: "6px", border: "1px solid #2a3042", background: "#1a1f2e", color: "#e8edf8" }}>CSV Selle</button>
+            <button type="button" onClick={() => loadManualCsv("rider")} style={{ padding: "8px 10px", borderRadius: "6px", border: "1px solid #2a3042", background: "#1a1f2e", color: "#e8edf8" }}>CSV Cavalier</button>
+            <button type="button" onClick={loadManualVideo} style={{ padding: "8px 10px", borderRadius: "6px", border: "1px solid #2a3042", background: "#1a1f2e", color: "#e8edf8" }}>Vidéo</button>
+          </div>
+        </div>
+      </div>
+
+      <div style={{ background: "#0f1419", borderRadius: "8px", padding: "10px", display: "flex", flexWrap: "wrap", gap: "8px" }}>
+        {STEPS.map((label, idx) => (
+          <button
+            key={label}
+            type="button"
+            onClick={() => setActiveStep(idx)}
+            style={{
+              padding: "8px 10px",
+              borderRadius: "6px",
+              border: activeStep === idx ? "1px solid #2f8cff" : "1px solid #2a3042",
+              background: activeStep === idx ? "#12304f" : "#1a1f2e",
+              color: "#e8edf8",
+              fontSize: "12px",
+              cursor: "pointer",
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {activeStep === 0 ? (
+        <>
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "12px", display: "grid", gridTemplateColumns: "repeat(5, minmax(120px, 1fr))", gap: "10px", alignItems: "end" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              Filtre passe-bande
+              <input type="checkbox" checked={filterEnabled} onChange={(e) => setFilterEnabled(e.target.checked)} />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              fmin (Hz)
+              <input type="number" step="0.1" value={freqMin} onChange={(e) => setFreqMin(Number(e.target.value))} style={selectStyle} />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              fmax (Hz)
+              <input type="number" step="0.1" value={freqMax} onChange={(e) => setFreqMax(Number(e.target.value))} style={selectStyle} />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              Axe acc
+              <select value={selectedAxis} onChange={(e) => setSelectedAxis(e.target.value)} style={selectStyle}>
+                <option value="x">X</option>
+                <option value="y">Y</option>
+                <option value="z">Z</option>
+              </select>
+            </label>
+            <div style={{ fontSize: "12px", color: "#8b95a7" }}>
+              Selle: {saddlePath ? saddlePath.split("/").pop() : "-"}
+            </div>
+            <div style={{ fontSize: "12px", color: "#8b95a7" }}>
+              Cavalier: {riderPath ? riderPath.split("/").pop() : "-"}
+            </div>
+          </div>
+
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "10px", color: "#8b95a7", fontSize: "12px" }}>
+            {syncInfo || "Recalage JSON en attente"}
+          </div>
+
+          {!hasStep1Data && (
+            <div style={{ background: "#0f1419", borderRadius: "8px", padding: "14px", color: "#8b95a7" }}>
+              Charge un sample (spider) ou importe CSV selle + CSV cavalier pour afficher l’étape 1.
+            </div>
+          )}
+
+          {hasStep1Data && (
+            <>
+              <Plot
+                data={[
+                  {
+                    x: saddleData.times.map(toDate),
+                    y: selectedAxis === "y" ? saddleData.accY : selectedAxis === "z" ? saddleData.accZ : saddleData.accX,
+                    name: `Selle acc${selectedAxis.toUpperCase()} brut`,
+                    type: "scatter",
+                    mode: "lines",
+                    line: { color: "#2f8cff" },
+                  },
+                  { x: saddleData.times.map(toDate), y: filtered.saddleAcc, name: "Selle acc filtré", type: "scatter", mode: "lines", line: { color: "#8ef4af" } },
+                ]}
+                layout={{ ...baseLayout, title: `Étape 1A — Selle: acc${selectedAxis.toUpperCase()} brut vs filtré`, yaxis: { title: `acc${selectedAxis.toUpperCase()}`, gridcolor: "#2a3042" } }}
+                style={{ width: "100%" }}
+                config={{ displaylogo: false, responsive: true }}
+              />
+
+              <Plot
+                data={[
+                  {
+                    x: riderTimesAligned.map(toDate),
+                    y: selectedAxis === "y" ? riderData.accY : selectedAxis === "z" ? riderData.accZ : riderData.accX,
+                    name: `Cavalier acc${selectedAxis.toUpperCase()} brut`,
+                    type: "scatter",
+                    mode: "lines",
+                    line: { color: "#ffb84d" },
+                  },
+                  { x: riderTimesAligned.map(toDate), y: filtered.riderAcc, name: "Cavalier acc filtré", type: "scatter", mode: "lines", line: { color: "#f9844a" } },
+                ]}
+                layout={{ ...baseLayout, title: `Étape 1B — Cavalier: acc${selectedAxis.toUpperCase()} brut vs filtré (recalé JSON)`, yaxis: { title: `acc${selectedAxis.toUpperCase()}`, gridcolor: "#2a3042" } }}
+                style={{ width: "100%" }}
+                config={{ displaylogo: false, responsive: true }}
+              />
+            </>
+          )}
+
+          {videoUrl && (
+            <div style={{ background: "#0f1419", borderRadius: "8px", padding: "12px" }}>
+              <div style={{ fontSize: "12px", color: "#8b95a7", marginBottom: "8px" }}>Vidéo: {videoPath.split("/").pop()}</div>
+              <video controls src={videoUrl} style={{ width: "100%", maxHeight: "360px", objectFit: "contain", background: "#000" }} />
+            </div>
+          )}
+        </>
+      ) : (
+        <div style={{ background: "#0f1419", borderRadius: "8px", padding: "14px", color: "#8b95a7" }}>
+          {STEPS[activeStep]} — contenu à implémenter.
+        </div>
+      )}
+
+      {error && <div style={{ color: "#ef476f", fontSize: "13px" }}>{error}</div>}
+    </div>
+  );
+}

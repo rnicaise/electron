@@ -2,6 +2,8 @@ import { useState } from "react";
 import PhaseIdentification from "./PhaseIdentification";
 import SampleComparison from "./SampleComparison";
 import CloudSamples from "./CloudSamples";
+import AlogoDetection from "./AlogoDetection";
+import AnalyseAdhoc from "./AnalyseAdhoc";
 import freejumpLogo from "./assets/logo.svg";
 import "./App.css";
 
@@ -33,6 +35,18 @@ function App() {
         >
           Comparaison d'échantillons
         </button>
+        <button
+          className={`app-tab ${activeTab === "alogo" ? "active" : ""}`}
+          onClick={() => setActiveTab("alogo")}
+        >
+          Détection ALOGO
+        </button>
+        <button
+          className={`app-tab ${activeTab === "adhoc" ? "active" : ""}`}
+          onClick={() => setActiveTab("adhoc")}
+        >
+          Analyse ad hoc
+        </button>
         <div className="app-tabs-spacer" />
         <button
           className={`app-tab ${activeTab === "cloud" ? "active" : ""}`}
@@ -45,6 +59,8 @@ function App() {
       <div className="app-tab-content">
         {activeTab === "phases" && <PhaseIdentification />}
         {activeTab === "comparison" && <SampleComparison />}
+        {activeTab === "alogo" && <AlogoDetection />}
+        {activeTab === "adhoc" && <AnalyseAdhoc />}
         {activeTab === "cloud" && <CloudSamples />}
       </div>
     </div>

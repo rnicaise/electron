@@ -53,6 +53,478 @@ const parseTimeToMs = (value) => {
   return (hours * 3600 + minutes * 60 + seconds) * 1000;
 };
 
+
+const mean = (values) => {
+  if (!values?.length) return null;
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+};
+
+const stdDev = (values, meanValue = null) => {
+  if (!values?.length) return null;
+  const avg = meanValue ?? mean(values);
+  if (!Number.isFinite(avg)) return null;
+  const variance = values.reduce((sum, value) => sum + (value - avg) ** 2, 0) / values.length;
+  return Math.sqrt(variance);
+};
+
+const estimateSampleRate = (times) => {
+  if (!Array.isArray(times) || times.length < 2) return null;
+  const deltas = [];
+  for (let i = 1; i < times.length; i += 1) {
+    const dt = times[i] - times[i - 1];
+    if (Number.isFinite(dt) && dt > 0) deltas.push(dt);
+  }
+  if (!deltas.length) return null;
+  deltas.sort((a, b) => a - b);
+  const mid = Math.floor(deltas.length / 2);
+  const median = deltas.length % 2 === 0 ? (deltas[mid - 1] + deltas[mid]) / 2 : deltas[mid];
+  if (!Number.isFinite(median) || median <= 0) return null;
+  return 1 / median;
+};
+
+const resampleSeries = (times, values, maxPoints = 512) => {
+  if (!Array.isArray(times) || !Array.isArray(values) || times.length !== values.length) {
+    return null;
+  }
+  if (times.length <= maxPoints) {
+    return { times, values };
+  }
+  const step = Math.ceil(times.length / maxPoints);
+  const resTimes = [];
+  const resValues = [];
+  for (let i = 0; i < times.length; i += step) {
+    resTimes.push(times[i]);
+    resValues.push(values[i]);
+  }
+  return { times: resTimes, values: resValues };
+};
+
+const detectPeaks = (times, values, minDistanceSeconds = 0.2) => {
+  if (!values?.length || values.length < 3) return [];
+  const avg = mean(values) ?? 0;
+  const sigma = stdDev(values, avg) ?? 0;
+  const threshold = avg + 0.5 * sigma;
+  const peaks = [];
+  let lastPeakTime = -Infinity;
+  for (let i = 1; i < values.length - 1; i += 1) {
+    const prev = values[i - 1];
+    const curr = values[i];
+    const next = values[i + 1];
+    if (curr > prev && curr >= next && curr >= threshold) {
+      const t = times[i];
+      if (t - lastPeakTime >= minDistanceSeconds) {
+        peaks.push({ index: i, time: t, value: curr });
+        lastPeakTime = t;
+      }
+    }
+  }
+  return peaks;
+};
+
+const computeAutocorrPeak = (values, sampleRate) => {
+  if (!values?.length || values.length < 8 || !Number.isFinite(sampleRate)) return null;
+  const avg = mean(values) ?? 0;
+  const centered = values.map((value) => value - avg);
+  const variance = centered.reduce((sum, value) => sum + value * value, 0);
+  if (!Number.isFinite(variance) || variance === 0) return null;
+  const maxLag = Math.min(Math.floor(values.length / 2), Math.floor(sampleRate * 3));
+  const minLag = Math.max(1, Math.floor(sampleRate * 0.2));
+  let bestLag = null;
+  let bestValue = -Infinity;
+  for (let lag = minLag; lag <= maxLag; lag += 1) {
+    let numerator = 0;
+    for (let i = 0; i < centered.length - lag; i += 1) {
+      numerator += centered[i] * centered[i + lag];
+    }
+    const corr = numerator / variance;
+    if (corr > bestValue) {
+      bestValue = corr;
+      bestLag = lag;
+    }
+  }
+  if (!Number.isFinite(bestValue) || bestLag === null) return null;
+  return { lagSeconds: bestLag / sampleRate, value: bestValue };
+};
+
+const computePsd = (values, sampleRate) => {
+  if (!values?.length || !Number.isFinite(sampleRate) || sampleRate <= 0) return null;
+  const N = values.length;
+  if (N < 8) return null;
+  const freqs = [];
+  const power = [];
+  for (let k = 1; k <= Math.floor(N / 2); k += 1) {
+    let re = 0;
+    let im = 0;
+    for (let n = 0; n < N; n += 1) {
+      const angle = (2 * Math.PI * k * n) / N;
+      re += values[n] * Math.cos(angle);
+      im -= values[n] * Math.sin(angle);
+    }
+    const p = (re * re + im * im) / N;
+    freqs.push((k * sampleRate) / N);
+    power.push(p);
+  }
+  if (!power.length) return null;
+  let maxIdx = 0;
+  for (let i = 1; i < power.length; i += 1) {
+    if (power[i] > power[maxIdx]) maxIdx = i;
+  }
+  return {
+    freqs,
+    power,
+    dominantFreq: freqs[maxIdx],
+    dominantPower: power[maxIdx],
+  };
+};
+
+const computeSpectralEntropy = (power) => {
+  if (!power?.length) return null;
+  const total = power.reduce((sum, val) => sum + val, 0);
+  if (!Number.isFinite(total) || total <= 0) return null;
+  const normalized = power.map((val) => val / total);
+  const entropy = -normalized.reduce((sum, p) => sum + (p > 0 ? p * Math.log(p) : 0), 0);
+  return entropy / Math.log(normalized.length);
+};
+
+const percentile = (values, p) => {
+  if (!values?.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = (sorted.length - 1) * p;
+  const lower = Math.floor(idx);
+  const upper = Math.ceil(idx);
+  if (lower === upper) return sorted[lower];
+  const weight = idx - lower;
+  return sorted[lower] * (1 - weight) + sorted[upper] * weight;
+};
+
+const rms = (values) => {
+  if (!values?.length) return null;
+  const sumSquares = values.reduce((sum, v) => sum + v * v, 0);
+  return Math.sqrt(sumSquares / values.length);
+};
+
+const filterFinite = (values) => values.filter((v) => Number.isFinite(v));
+
+const sliceWindow = (times, values, start, end, startIdxRef, endIdxRef) => {
+  while (startIdxRef.current < times.length && times[startIdxRef.current] < start) {
+    startIdxRef.current += 1;
+  }
+  if (endIdxRef.current < startIdxRef.current) endIdxRef.current = startIdxRef.current;
+  while (endIdxRef.current < times.length && times[endIdxRef.current] < end) {
+    endIdxRef.current += 1;
+  }
+  return filterFinite(values.slice(startIdxRef.current, endIdxRef.current));
+};
+
+const computeWindowedStats = (series, windowSeconds, stepSeconds, range) => {
+  if (!series?.times?.length || !series?.gyroMagnitude?.length) return [];
+  const times = series.times;
+  const values = series.gyroMagnitude;
+  const totalDuration = times[times.length - 1];
+  if (!Number.isFinite(totalDuration)) return [];
+
+  const startBound = range?.start ?? 0;
+  const endBound = range?.end ?? totalDuration;
+  const maxStart = Math.min(endBound - windowSeconds, totalDuration - windowSeconds);
+  if (maxStart <= startBound) return [];
+
+  const results = [];
+  const startIdxRef = { current: 0 };
+  const endIdxRef = { current: 0 };
+
+  for (let start = startBound; start <= maxStart; start += stepSeconds) {
+    const end = start + windowSeconds;
+    const slice = sliceWindow(times, values, start, end, startIdxRef, endIdxRef);
+    if (!slice.length) continue;
+    const p50 = percentile(slice, 0.5);
+    const p90 = percentile(slice, 0.9);
+    const p99 = percentile(slice, 0.99);
+    const rmsValue = rms(slice);
+    const maxValue = Math.max(...slice);
+    const crest = rmsValue && rmsValue > 0 ? maxValue / rmsValue : null;
+    results.push({
+      start,
+      end,
+      center: start + windowSeconds / 2,
+      p50,
+      p90,
+      p99,
+      rms: rmsValue,
+      crest,
+    });
+  }
+
+  return results;
+};
+
+const interpolateAt = (times, values, target) => {
+  if (!times?.length || !values?.length) return null;
+  if (target < times[0] || target > times[times.length - 1]) return null;
+  let left = 0;
+  let right = times.length - 1;
+  while (right - left > 1) {
+    const mid = Math.floor((left + right) / 2);
+    if (times[mid] <= target) left = mid;
+    else right = mid;
+  }
+  const t0 = times[left];
+  const t1 = times[right];
+  const v0 = values[left];
+  const v1 = values[right];
+  const alpha = t1 > t0 ? (target - t0) / (t1 - t0) : 0;
+  return v0 + alpha * (v1 - v0);
+};
+
+const sampleUniform = (series, start, end, targetRate = 100) => {
+  if (!series?.times?.length || !series?.gyroMagnitude?.length) return null;
+  const dt = 1 / targetRate;
+  const samples = [];
+  for (let t = start; t < end; t += dt) {
+    const v = interpolateAt(series.times, series.gyroMagnitude, t);
+    if (!Number.isFinite(v)) return null;
+    samples.push(v);
+  }
+  return samples;
+};
+
+const computeSlidingCorrelation = (
+  saddle,
+  rider,
+  windowSeconds,
+  stepSeconds,
+  lagSamples = 15,
+  range,
+) => {
+  if (!saddle || !rider) return [];
+  const seriesStart = Math.max(saddle.times[0], rider.times[0]);
+  const seriesEnd = Math.min(
+    saddle.times[saddle.times.length - 1],
+    rider.times[rider.times.length - 1],
+  );
+  const startBound = Math.max(seriesStart, range?.start ?? seriesStart);
+  const endBound = Math.min(seriesEnd, range?.end ?? seriesEnd);
+  const maxStart = endBound - windowSeconds;
+  if (maxStart <= startBound) return [];
+  const results = [];
+  const rate = 100;
+
+  for (let start = startBound; start <= maxStart; start += stepSeconds) {
+    const end = start + windowSeconds;
+    const saddleSamples = sampleUniform(saddle, start, end, rate);
+    const riderSamples = sampleUniform(rider, start, end, rate);
+    if (!saddleSamples || !riderSamples) continue;
+    const meanS = mean(saddleSamples) ?? 0;
+    const meanR = mean(riderSamples) ?? 0;
+    const centeredS = saddleSamples.map((v) => v - meanS);
+    const centeredR = riderSamples.map((v) => v - meanR);
+    const denomS = Math.sqrt(centeredS.reduce((sum, v) => sum + v * v, 0));
+    const denomR = Math.sqrt(centeredR.reduce((sum, v) => sum + v * v, 0));
+    if (denomS === 0 || denomR === 0) continue;
+
+    let bestCorr = -Infinity;
+    let bestLag = 0;
+    for (let lag = -lagSamples; lag <= lagSamples; lag += 1) {
+      let sum = 0;
+      let count = 0;
+      for (let i = 0; i < centeredS.length; i += 1) {
+        const j = i + lag;
+        if (j < 0 || j >= centeredR.length) continue;
+        sum += centeredS[i] * centeredR[j];
+        count += 1;
+      }
+      if (count === 0) continue;
+      const corr = sum / (denomS * denomR);
+      if (corr > bestCorr) {
+        bestCorr = corr;
+        bestLag = lag;
+      }
+    }
+
+    results.push({
+      center: start + windowSeconds / 2,
+      corr: bestCorr,
+      lagMs: (bestLag / rate) * 1000,
+    });
+  }
+
+  return results;
+};
+
+const computeBandpowerFeatures = (series, windowSeconds, stepSeconds, range) => {
+  if (!series?.times?.length || !series?.gyroMagnitude?.length) return [];
+  const sampleRate = estimateSampleRate(series.times);
+  if (!Number.isFinite(sampleRate)) return [];
+  const totalDuration = series.times[series.times.length - 1];
+  const startBound = range?.start ?? 0;
+  const endBound = range?.end ?? totalDuration;
+  const maxStart = Math.min(endBound - windowSeconds, totalDuration - windowSeconds);
+  if (maxStart <= startBound) return [];
+
+  const results = [];
+  const startIdxRef = { current: 0 };
+  const endIdxRef = { current: 0 };
+
+  for (let start = startBound; start <= maxStart; start += stepSeconds) {
+    const end = start + windowSeconds;
+    const slice = sliceWindow(series.times, series.gyroMagnitude, start, end, startIdxRef, endIdxRef);
+    if (slice.length < 8) continue;
+    const psd = computePsd(slice, sampleRate);
+    if (!psd?.freqs?.length || !psd?.power?.length) continue;
+
+    let eLF = 0;
+    let eMF = 0;
+    let eHF = 0;
+    for (let i = 0; i < psd.freqs.length; i += 1) {
+      const f = psd.freqs[i];
+      const p = psd.power[i];
+      if (f >= 0.5 && f < 3) eLF += p;
+      else if (f >= 3 && f < 8) eMF += p;
+      else if (f >= 8 && f <= 20) eHF += p;
+    }
+    const hfRatio = (eLF + eMF) > 0 ? eHF / (eLF + eMF) : null;
+    const entropy = computeSpectralEntropy(psd.power);
+    results.push({
+      center: start + windowSeconds / 2,
+      hfRatio,
+      entropy,
+    });
+  }
+
+  return results;
+};
+
+
+const buildUniformGrid = (times, values, targetRate) => {
+  if (!times?.length || !values?.length || times.length !== values.length) return null;
+  const t0 = times[0];
+  const t1 = times[times.length - 1];
+  if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 <= t0) return null;
+  const dt = 1 / targetRate;
+  const total = Math.floor((t1 - t0) / dt);
+  const gridTimes = [];
+  const gridValues = [];
+  let idx = 0;
+  for (let i = 0; i <= total; i += 1) {
+    const t = t0 + i * dt;
+    while (idx < times.length - 1 && times[idx + 1] < t) idx += 1;
+    const tLeft = times[idx];
+    const tRight = times[idx + 1] ?? tLeft;
+    const vLeft = values[idx];
+    const vRight = values[idx + 1] ?? vLeft;
+    const alpha = tRight > tLeft ? (t - tLeft) / (tRight - tLeft) : 0;
+    gridTimes.push(t);
+    gridValues.push(vLeft + alpha * (vRight - vLeft));
+  }
+  return { times: gridTimes, values: gridValues, dt };
+};
+
+const computeCrossCorrelation = (seriesA, seriesB, maxLagSeconds = 0.5) => {
+  if (!seriesA || !seriesB) return null;
+  const rateA = estimateSampleRate(seriesA.times);
+  const rateB = estimateSampleRate(seriesB.times);
+  if (!Number.isFinite(rateA) || !Number.isFinite(rateB)) return null;
+  const targetRate = Math.min(rateA, rateB, 200);
+  const gridA = buildUniformGrid(seriesA.times, seriesA.accMagnitude, targetRate);
+  const gridB = buildUniformGrid(seriesB.times, seriesB.accMagnitude, targetRate);
+  if (!gridA || !gridB) return null;
+  const len = Math.min(gridA.values.length, gridB.values.length);
+  if (len < 8) return null;
+  const a = gridA.values.slice(0, len);
+  const b = gridB.values.slice(0, len);
+  const meanA = mean(a) ?? 0;
+  const meanB = mean(b) ?? 0;
+  const centeredA = a.map((value) => value - meanA);
+  const centeredB = b.map((value) => value - meanB);
+  const denomA = Math.sqrt(centeredA.reduce((sum, value) => sum + value * value, 0));
+  const denomB = Math.sqrt(centeredB.reduce((sum, value) => sum + value * value, 0));
+  if (!Number.isFinite(denomA) || !Number.isFinite(denomB) || denomA === 0 || denomB === 0) return null;
+  const maxLag = Math.min(Math.floor(maxLagSeconds * targetRate), len - 1);
+  let bestCorr = -Infinity;
+  let bestLag = 0;
+  for (let lag = -maxLag; lag <= maxLag; lag += 1) {
+    let sum = 0;
+    for (let i = 0; i < len; i += 1) {
+      const j = i + lag;
+      if (j < 0 || j >= len) continue;
+      sum += centeredA[i] * centeredB[j];
+    }
+    const corr = sum / (denomA * denomB);
+    if (corr > bestCorr) {
+      bestCorr = corr;
+      bestLag = lag;
+    }
+  }
+  return {
+    corr: bestCorr,
+    lagMs: (bestLag / targetRate) * 1000,
+  };
+};
+
+const computeWindowAnalysis = (series, windowSeconds = 2, stepSeconds = 1) => {
+  if (!series?.times?.length || !series?.accMagnitude?.length) return null;
+  const sampleRate = estimateSampleRate(series.times);
+  if (!Number.isFinite(sampleRate)) return null;
+  const totalDuration = series.times[series.times.length - 1];
+  if (!Number.isFinite(totalDuration) || totalDuration <= 0) return null;
+  const windows = [];
+  const dominantSeries = [];
+  const spectrogram = [];
+  const spectrogramTimes = [];
+  let spectrogramFreqs = null;
+
+  for (let start = 0; start + windowSeconds <= totalDuration; start += stepSeconds) {
+    const end = start + windowSeconds;
+    const indices = series.times.reduce((acc, t, idx) => {
+      if (t >= start && t < end) acc.push(idx);
+      return acc;
+    }, []);
+    if (indices.length < 8) continue;
+    const sliceTimes = indices.map((idx) => series.times[idx]);
+    const sliceValues = indices.map((idx) => series.accMagnitude[idx]);
+    const resampled = resampleSeries(sliceTimes, sliceValues, 512) || { times: sliceTimes, values: sliceValues };
+    const peaks = detectPeaks(resampled.times, resampled.values, 0.2);
+    const intervals = [];
+    for (let i = 1; i < peaks.length; i += 1) {
+      intervals.push(peaks[i].time - peaks[i - 1].time);
+    }
+    const meanDt = mean(intervals);
+    const stdDt = stdDev(intervals, meanDt);
+    const cv = Number.isFinite(meanDt) && meanDt > 0 ? stdDt / meanDt : null;
+    const autocorr = computeAutocorrPeak(resampled.values, sampleRate);
+    const psd = computePsd(resampled.values, sampleRate);
+    const entropy = psd ? computeSpectralEntropy(psd.power) : null;
+
+    if (psd) {
+      dominantSeries.push(psd.dominantFreq);
+      spectrogram.push(psd.power.map((val) => Math.log10(val + 1e-6)));
+      spectrogramTimes.push(start + windowSeconds / 2);
+      if (!spectrogramFreqs) spectrogramFreqs = psd.freqs;
+    }
+
+    windows.push({
+      start,
+      end,
+      meanDt,
+      stdDt,
+      cv,
+      autocorrLag: autocorr?.lagSeconds ?? null,
+      autocorrValue: autocorr?.value ?? null,
+      dominantFreq: psd?.dominantFreq ?? null,
+      dominantPower: psd?.dominantPower ?? null,
+      spectralEntropy: entropy,
+    });
+  }
+
+  const dominantMean = mean(dominantSeries);
+  const dominantVar = stdDev(dominantSeries, dominantMean);
+
+  return {
+    windows,
+    dominantVar,
+    spectrogram: spectrogram.length ? { times: spectrogramTimes, freqs: spectrogramFreqs, power: spectrogram } : null,
+  };
+};
+
 export default function SampleComparison() {
   const [samples, setSamples] = useState([]);
   const [leftSample, setLeftSample] = useState(null);
@@ -61,13 +533,8 @@ export default function SampleComparison() {
   const [rightData, setRightData] = useState(null);
   const [leftVideoUrl, setLeftVideoUrl] = useState(null);
   const [rightVideoUrl, setRightVideoUrl] = useState(null);
-  const [currentTime, setCurrentTime] = useState(0);
-
-  // Sélection des axes à afficher - séparés pour selle et cavalier, acc et gyro
-  const [visibleAccTracesSaddle, setVisibleAccTracesSaddle] = useState({ ax: false, ay: false, az: false, magnitude: true });
-  const [visibleAccTracesRider, setVisibleAccTracesRider] = useState({ ax: false, ay: false, az: false, magnitude: true });
-  const [visibleGyroTracesSaddle, setVisibleGyroTracesSaddle] = useState({ gx: false, gy: false, gz: false, magnitude: true });
-  const [visibleGyroTracesRider, setVisibleGyroTracesRider] = useState({ gx: false, gy: false, gz: false, magnitude: true });
+  const [zoomStart, setZoomStart] = useState("");
+  const [zoomEnd, setZoomEnd] = useState("");
 
   const leftVideoRef = useRef(null);
   const rightVideoRef = useRef(null);
@@ -364,132 +831,351 @@ export default function SampleComparison() {
     }
   };
 
-  const handleTimeUpdate = (e, isLeft) => {
-    const time = e.target.currentTime;
-    setCurrentTime(time);
-    if (isLeft && rightVideoRef.current) {
-      if (Math.abs(rightVideoRef.current.currentTime - time) > 0.1) {
-        rightVideoRef.current.currentTime = time;
-      }
-    } else if (!isLeft && leftVideoRef.current) {
-      if (Math.abs(leftVideoRef.current.currentTime - time) > 0.1) {
-        leftVideoRef.current.currentTime = time;
-      }
-    }
-  };
+  const handleTimeUpdate = () => {};
+  const handlePlay = () => {};
+  const handlePause = () => {};
 
-  const handlePlay = (isLeft) => {
-    if (isLeft && rightVideoRef.current) rightVideoRef.current.play();
-    else if (!isLeft && leftVideoRef.current) leftVideoRef.current.play();
-  };
+  const windowSeconds = 0.5;
+  const stepSeconds = 0.1;
+  const lagSamples = 15;
 
-  const handlePause = (isLeft) => {
-    if (isLeft && rightVideoRef.current) rightVideoRef.current.pause();
-    else if (!isLeft && leftVideoRef.current) leftVideoRef.current.pause();
-  };
+  const zoomRange = useMemo(() => {
+    const start = Number(zoomStart);
+    const end = Number(zoomEnd);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+    if (end <= start) return null;
+    return { start, end };
+  }, [zoomStart, zoomEnd]);
 
   // Convertir les secondes en dates pour l'affichage mm:ss
   const secondsToDate = (seconds) => new Date(seconds * 1000);
 
-  // Créer les données des graphiques pour un sample
-  const createAccPlotData = (sensorData, visibleTraces) => {
-    if (!sensorData) return [];
+  const createMagnitudePlotData = (saddleData, riderData) => {
     const traces = [];
-    const timesAsDate = sensorData.times.map(secondsToDate);
-
-    if (visibleTraces.ax) {
+    if (saddleData?.times?.length) {
       traces.push({
-        x: timesAsDate,
-        y: sensorData.accX,
-        name: "ax",
+        x: saddleData.times.map(secondsToDate),
+        y: saddleData.gyroMagnitude,
+        name: "Selle |ω|",
         mode: "lines",
-        line: { color: "#fc5b3f", width: 1 },
+        line: { color: "#2f8cff", width: 1.5 },
       });
     }
-    if (visibleTraces.ay) {
+    if (riderData?.times?.length) {
       traces.push({
-        x: timesAsDate,
-        y: sensorData.accY,
-        name: "ay",
+        x: riderData.times.map(secondsToDate),
+        y: riderData.gyroMagnitude,
+        name: "Cavalier |ω|",
         mode: "lines",
-        line: { color: "#8c7bff", width: 1 },
-      });
-    }
-    if (visibleTraces.az) {
-      traces.push({
-        x: timesAsDate,
-        y: sensorData.accZ,
-        name: "az",
-        mode: "lines",
-        line: { color: "#2bbf6a", width: 1 },
-      });
-    }
-    if (visibleTraces.magnitude) {
-      traces.push({
-        x: timesAsDate,
-        y: sensorData.accMagnitude,
-        name: "magnitude",
-        mode: "lines",
-        line: { color: "#ff4757", width: 1 },
+        line: { color: "#ffb84d", width: 1.5 },
       });
     }
     return traces;
   };
 
-  const createGyroPlotData = (sensorData, visibleTraces) => {
-    if (!sensorData) return [];
-    const traces = [];
-    const timesAsDate = sensorData.times.map(secondsToDate);
+  const buildRatioSeries = (saddleStats, riderStats) => {
+    if (!saddleStats?.length || !riderStats?.length) return [];
+    const riderMap = new Map();
+    riderStats.forEach((row) => {
+      riderMap.set(row.center.toFixed(3), row);
+    });
+    const ratioSeries = [];
+    saddleStats.forEach((row) => {
+      const riderRow = riderMap.get(row.center.toFixed(3));
+      if (!riderRow) return;
+      if (!Number.isFinite(row.p90) || !Number.isFinite(riderRow.p90) || row.p90 === 0) return;
+      ratioSeries.push({
+        center: row.center,
+        ratio: riderRow.p90 / row.p90,
+        delta: riderRow.p90 - row.p90,
+      });
+    });
+    return ratioSeries;
+  };
 
-    if (visibleTraces.gx) {
-      traces.push({
-        x: timesAsDate,
-        y: sensorData.gyroX,
-        name: "gx",
-        mode: "lines",
-        line: { color: "#fc5b3f", width: 1 },
+  const buildDeltaSeries = (saddleStats, riderStats, key) => {
+    if (!saddleStats?.length || !riderStats?.length) return [];
+    const riderMap = new Map();
+    riderStats.forEach((row) => {
+      riderMap.set(row.center.toFixed(3), row);
+    });
+    const result = [];
+    saddleStats.forEach((row) => {
+      const riderRow = riderMap.get(row.center.toFixed(3));
+      if (!riderRow) return;
+      const left = row[key];
+      const right = riderRow[key];
+      if (!Number.isFinite(left) || !Number.isFinite(right)) return;
+      result.push({ center: row.center, value: right - left });
+    });
+    return result;
+  };
+
+  const buildWindowedTraces = (saddleStats, riderStats, ratioSeries) => {
+    const traces = [];
+    const pushTrace = (stats, key, name, color, dash, axis = "y") => {
+      if (!stats?.length) return;
+      const x = [];
+      const y = [];
+      stats.forEach((row) => {
+        if (!Number.isFinite(row[key])) return;
+        x.push(row.center);
+        y.push(row[key]);
       });
-    }
-    if (visibleTraces.gy) {
+      if (!x.length) return;
       traces.push({
-        x: timesAsDate,
-        y: sensorData.gyroY,
-        name: "gy",
+        x,
+        y,
+        type: "scatter",
         mode: "lines",
-        line: { color: "#8c7bff", width: 1 },
+        name,
+        line: { color, width: 1.4, dash },
+        yaxis: axis,
       });
-    }
-    if (visibleTraces.gz) {
-      traces.push({
-        x: timesAsDate,
-        y: sensorData.gyroZ,
-        name: "gz",
-        mode: "lines",
-        line: { color: "#2bbf6a", width: 1 },
+    };
+
+    pushTrace(saddleStats, "p50", "P50 selle", "#2f8cff", "solid");
+    pushTrace(saddleStats, "p90", "P90 selle", "#2f8cff", "dash");
+    pushTrace(saddleStats, "p99", "P99 selle", "#2f8cff", "dot");
+    pushTrace(riderStats, "p50", "P50 cavalier", "#ffb84d", "solid");
+    pushTrace(riderStats, "p90", "P90 cavalier", "#ffb84d", "dash");
+    pushTrace(riderStats, "p99", "P99 cavalier", "#ffb84d", "dot");
+
+    pushTrace(saddleStats, "rms", "RMS selle", "#7bd3a6", "solid", "y2");
+    pushTrace(riderStats, "rms", "RMS cavalier", "#7bd3a6", "dash", "y2");
+    pushTrace(saddleStats, "crest", "Crest selle", "#d48cf5", "solid", "y2");
+    pushTrace(riderStats, "crest", "Crest cavalier", "#d48cf5", "dash", "y2");
+
+    if (ratioSeries?.length) {
+      const ratioX = [];
+      const ratioY = [];
+      const deltaY = [];
+      ratioSeries.forEach((row) => {
+        if (Number.isFinite(row.ratio)) {
+          ratioX.push(row.center);
+          ratioY.push(row.ratio);
+        }
+        if (Number.isFinite(row.delta)) {
+          deltaY.push(row.delta);
+        }
       });
+      if (ratioX.length) {
+        traces.push({
+          x: ratioX,
+          y: ratioY,
+          type: "scatter",
+          mode: "lines",
+          name: "Ratio P90 cav/selle",
+          line: { color: "#6ee7ff", width: 1.6 },
+          yaxis: "y2",
+        });
+      }
+      if (ratioX.length && deltaY.length === ratioX.length) {
+        traces.push({
+          x: ratioX,
+          y: deltaY,
+          type: "scatter",
+          mode: "lines",
+          name: "Delta P90 cav-selle",
+          line: { color: "#a0aec0", width: 1.2, dash: "dot" },
+          yaxis: "y2",
+        });
+      }
     }
-    if (visibleTraces.magnitude) {
-      traces.push({
-        x: timesAsDate,
-        y: sensorData.gyroMagnitude,
-        name: "magnitude",
-        mode: "lines",
-        line: { color: "#ff4757", width: 1 },
-      });
-    }
+
     return traces;
   };
 
-  // Données pour chaque graphique séparément (gauche/droite, selle/cavalier, acc/gyro)
-  const leftAccSaddlePlotData = useMemo(() => createAccPlotData(leftData?.saddle, visibleAccTracesSaddle), [leftData, visibleAccTracesSaddle]);
-  const leftAccRiderPlotData = useMemo(() => createAccPlotData(leftData?.rider, visibleAccTracesRider), [leftData, visibleAccTracesRider]);
-  const leftGyroSaddlePlotData = useMemo(() => createGyroPlotData(leftData?.saddle, visibleGyroTracesSaddle), [leftData, visibleGyroTracesSaddle]);
-  const leftGyroRiderPlotData = useMemo(() => createGyroPlotData(leftData?.rider, visibleGyroTracesRider), [leftData, visibleGyroTracesRider]);
+  const buildCorrelationTraces = (series) => {
+    if (!series?.length) return [];
+    const x = [];
+    const corr = [];
+    const lag = [];
+    series.forEach((row) => {
+      if (!Number.isFinite(row.center)) return;
+      x.push(row.center);
+      corr.push(Number.isFinite(row.corr) ? row.corr : null);
+      lag.push(Number.isFinite(row.lagMs) ? row.lagMs : null);
+    });
+    return [
+      {
+        x,
+        y: corr,
+        type: "scatter",
+        mode: "lines",
+        name: "Corr max",
+        line: { color: "#7bd3a6", width: 1.6 },
+      },
+      {
+        x,
+        y: lag,
+        type: "scatter",
+        mode: "lines",
+        name: "Lag (ms)",
+        line: { color: "#ff8fab", width: 1.4, dash: "dash" },
+        yaxis: "y2",
+      },
+    ];
+  };
 
-  const rightAccSaddlePlotData = useMemo(() => createAccPlotData(rightData?.saddle, visibleAccTracesSaddle), [rightData, visibleAccTracesSaddle]);
-  const rightAccRiderPlotData = useMemo(() => createAccPlotData(rightData?.rider, visibleAccTracesRider), [rightData, visibleAccTracesRider]);
-  const rightGyroSaddlePlotData = useMemo(() => createGyroPlotData(rightData?.saddle, visibleGyroTracesSaddle), [rightData, visibleGyroTracesSaddle]);
-  const rightGyroRiderPlotData = useMemo(() => createGyroPlotData(rightData?.rider, visibleGyroTracesRider), [rightData, visibleGyroTracesRider]);
+  const buildBandpowerTraces = (saddleFeatures, riderFeatures, deltaHfSeries) => {
+    const traces = [];
+    const pushTrace = (stats, key, name, color, dash, axis = "y") => {
+      if (!stats?.length) return;
+      const x = [];
+      const y = [];
+      stats.forEach((row) => {
+        if (!Number.isFinite(row[key])) return;
+        x.push(row.center);
+        y.push(row[key]);
+      });
+      if (!x.length) return;
+      traces.push({
+        x,
+        y,
+        type: "scatter",
+        mode: "lines",
+        name,
+        line: { color, width: 1.4, dash },
+        yaxis: axis,
+      });
+    };
+
+    pushTrace(saddleFeatures, "hfRatio", "HF ratio selle", "#2f8cff", "solid");
+    pushTrace(riderFeatures, "hfRatio", "HF ratio cavalier", "#ffb84d", "solid");
+    pushTrace(saddleFeatures, "entropy", "Entropy selle", "#7bd3a6", "solid", "y2");
+    pushTrace(riderFeatures, "entropy", "Entropy cavalier", "#7bd3a6", "dash", "y2");
+
+    if (deltaHfSeries?.length) {
+      const x = [];
+      const y = [];
+      deltaHfSeries.forEach((row) => {
+        if (!Number.isFinite(row.value)) return;
+        x.push(row.center);
+        y.push(row.value);
+      });
+      if (x.length) {
+        traces.push({
+          x,
+          y,
+          type: "scatter",
+          mode: "lines",
+          name: "Delta HF cav-selle",
+          line: { color: "#a0aec0", width: 1.2, dash: "dot" },
+        });
+      }
+    }
+
+    return traces;
+  };
+
+  const leftMagnitudePlotData = useMemo(
+    () => createMagnitudePlotData(leftData?.saddle, leftData?.rider),
+    [leftData],
+  );
+  const rightMagnitudePlotData = useMemo(
+    () => createMagnitudePlotData(rightData?.saddle, rightData?.rider),
+    [rightData],
+  );
+  const leftStatsSaddle = useMemo(
+    () => computeWindowedStats(leftData?.saddle, windowSeconds, stepSeconds, zoomRange),
+    [leftData, windowSeconds, stepSeconds, zoomRange],
+  );
+  const leftStatsRider = useMemo(
+    () => computeWindowedStats(leftData?.rider, windowSeconds, stepSeconds, zoomRange),
+    [leftData, windowSeconds, stepSeconds, zoomRange],
+  );
+  const rightStatsSaddle = useMemo(
+    () => computeWindowedStats(rightData?.saddle, windowSeconds, stepSeconds, zoomRange),
+    [rightData, windowSeconds, stepSeconds, zoomRange],
+  );
+  const rightStatsRider = useMemo(
+    () => computeWindowedStats(rightData?.rider, windowSeconds, stepSeconds, zoomRange),
+    [rightData, windowSeconds, stepSeconds, zoomRange],
+  );
+
+  const leftRatioSeries = useMemo(
+    () => buildRatioSeries(leftStatsSaddle, leftStatsRider),
+    [leftStatsSaddle, leftStatsRider],
+  );
+  const rightRatioSeries = useMemo(
+    () => buildRatioSeries(rightStatsSaddle, rightStatsRider),
+    [rightStatsSaddle, rightStatsRider],
+  );
+
+  const leftCorrelation = useMemo(
+    () => computeSlidingCorrelation(
+      leftData?.saddle,
+      leftData?.rider,
+      windowSeconds,
+      stepSeconds,
+      lagSamples,
+      zoomRange,
+    ),
+    [leftData, windowSeconds, stepSeconds, lagSamples, zoomRange],
+  );
+  const rightCorrelation = useMemo(
+    () => computeSlidingCorrelation(
+      rightData?.saddle,
+      rightData?.rider,
+      windowSeconds,
+      stepSeconds,
+      lagSamples,
+      zoomRange,
+    ),
+    [rightData, windowSeconds, stepSeconds, lagSamples, zoomRange],
+  );
+
+  const leftBandSaddle = useMemo(
+    () => computeBandpowerFeatures(leftData?.saddle, windowSeconds, stepSeconds, zoomRange),
+    [leftData, windowSeconds, stepSeconds, zoomRange],
+  );
+  const leftBandRider = useMemo(
+    () => computeBandpowerFeatures(leftData?.rider, windowSeconds, stepSeconds, zoomRange),
+    [leftData, windowSeconds, stepSeconds, zoomRange],
+  );
+  const rightBandSaddle = useMemo(
+    () => computeBandpowerFeatures(rightData?.saddle, windowSeconds, stepSeconds, zoomRange),
+    [rightData, windowSeconds, stepSeconds, zoomRange],
+  );
+  const rightBandRider = useMemo(
+    () => computeBandpowerFeatures(rightData?.rider, windowSeconds, stepSeconds, zoomRange),
+    [rightData, windowSeconds, stepSeconds, zoomRange],
+  );
+
+  const leftDeltaHf = useMemo(
+    () => buildDeltaSeries(leftBandSaddle, leftBandRider, "hfRatio"),
+    [leftBandSaddle, leftBandRider],
+  );
+  const rightDeltaHf = useMemo(
+    () => buildDeltaSeries(rightBandSaddle, rightBandRider, "hfRatio"),
+    [rightBandSaddle, rightBandRider],
+  );
+
+  const leftWindowedTraces = useMemo(
+    () => buildWindowedTraces(leftStatsSaddle, leftStatsRider, leftRatioSeries),
+    [leftStatsSaddle, leftStatsRider, leftRatioSeries],
+  );
+  const rightWindowedTraces = useMemo(
+    () => buildWindowedTraces(rightStatsSaddle, rightStatsRider, rightRatioSeries),
+    [rightStatsSaddle, rightStatsRider, rightRatioSeries],
+  );
+  const leftCorrelationTraces = useMemo(
+    () => buildCorrelationTraces(leftCorrelation),
+    [leftCorrelation],
+  );
+  const rightCorrelationTraces = useMemo(
+    () => buildCorrelationTraces(rightCorrelation),
+    [rightCorrelation],
+  );
+  const leftBandTraces = useMemo(
+    () => buildBandpowerTraces(leftBandSaddle, leftBandRider, leftDeltaHf),
+    [leftBandSaddle, leftBandRider, leftDeltaHf],
+  );
+  const rightBandTraces = useMemo(
+    () => buildBandpowerTraces(rightBandSaddle, rightBandRider, rightDeltaHf),
+    [rightBandSaddle, rightBandRider, rightDeltaHf],
+  );
 
   // Fonction pour formater les secondes en mm:ss
   const formatTimeAxis = (seconds) => {
@@ -511,56 +1197,114 @@ export default function SampleComparison() {
       tickvals: undefined,
       ticktext: undefined,
     },
-    yaxis: { gridcolor: "#2a3042", color: "#e8edf8" },
+    yaxis: { gridcolor: "#2a3042", color: "#e8edf8", automargin: true },
     hovermode: "closest",
     showlegend: true,
     legend: { x: 1, xanchor: "right", y: 1, font: { size: 10 } },
   };
 
-  // Composant pour les checkboxes d'accélération
-  const AccCheckboxes = ({ traces, setTraces }) => (
-    <div style={{ display: "flex", gap: "12px", fontSize: "12px" }}>
-      <label style={{ display: "flex", alignItems: "center", gap: "4px", cursor: "pointer" }}>
-        <input type="checkbox" checked={traces.ax} onChange={(e) => setTraces(prev => ({ ...prev, ax: e.target.checked }))} />
-        <span style={{ color: "#fc5b3f" }}>ax</span>
-      </label>
-      <label style={{ display: "flex", alignItems: "center", gap: "4px", cursor: "pointer" }}>
-        <input type="checkbox" checked={traces.ay} onChange={(e) => setTraces(prev => ({ ...prev, ay: e.target.checked }))} />
-        <span style={{ color: "#8c7bff" }}>ay</span>
-      </label>
-      <label style={{ display: "flex", alignItems: "center", gap: "4px", cursor: "pointer" }}>
-        <input type="checkbox" checked={traces.az} onChange={(e) => setTraces(prev => ({ ...prev, az: e.target.checked }))} />
-        <span style={{ color: "#2bbf6a" }}>az</span>
-      </label>
-      <label style={{ display: "flex", alignItems: "center", gap: "4px", cursor: "pointer" }}>
-        <input type="checkbox" checked={traces.magnitude} onChange={(e) => setTraces(prev => ({ ...prev, magnitude: e.target.checked }))} />
-        <span style={{ color: "#ff4757", fontWeight: "600" }}>magnitude</span>
-      </label>
-    </div>
-  );
+  const plotLayoutSeconds = {
+    paper_bgcolor: "#0f1419",
+    plot_bgcolor: "#1a1f2e",
+    font: { color: "#e8edf8" },
+    margin: { l: 50, r: 20, t: 10, b: 40 },
+    xaxis: { title: "Temps (s)", gridcolor: "#2a3042", color: "#e8edf8" },
+    yaxis: { gridcolor: "#2a3042", color: "#e8edf8", automargin: true },
+    hovermode: "closest",
+    showlegend: true,
+    legend: { x: 1, xanchor: "right", y: 1, font: { size: 10 } },
+  };
 
-  // Composant pour les checkboxes de gyroscope
-  const GyroCheckboxes = ({ traces, setTraces }) => (
-    <div style={{ display: "flex", gap: "12px", fontSize: "12px" }}>
-      <label style={{ display: "flex", alignItems: "center", gap: "4px", cursor: "pointer" }}>
-        <input type="checkbox" checked={traces.gx} onChange={(e) => setTraces(prev => ({ ...prev, gx: e.target.checked }))} />
-        <span style={{ color: "#fc5b3f" }}>gx</span>
-      </label>
-      <label style={{ display: "flex", alignItems: "center", gap: "4px", cursor: "pointer" }}>
-        <input type="checkbox" checked={traces.gy} onChange={(e) => setTraces(prev => ({ ...prev, gy: e.target.checked }))} />
-        <span style={{ color: "#8c7bff" }}>gy</span>
-      </label>
-      <label style={{ display: "flex", alignItems: "center", gap: "4px", cursor: "pointer" }}>
-        <input type="checkbox" checked={traces.gz} onChange={(e) => setTraces(prev => ({ ...prev, gz: e.target.checked }))} />
-        <span style={{ color: "#2bbf6a" }}>gz</span>
-      </label>
-      <label style={{ display: "flex", alignItems: "center", gap: "4px", cursor: "pointer" }}>
-        <input type="checkbox" checked={traces.magnitude} onChange={(e) => setTraces(prev => ({ ...prev, magnitude: e.target.checked }))} />
-        <span style={{ color: "#ff4757", fontWeight: "600" }}>magnitude</span>
-      </label>
-    </div>
-  );
+  const windowedLayout = {
+    ...plotLayoutSeconds,
+    yaxis: { ...plotLayoutSeconds.yaxis, title: "P50 / P90 / P99" },
+    yaxis2: {
+      title: "RMS / Crest / Ratio",
+      overlaying: "y",
+      side: "right",
+      color: "#7bd3a6",
+      showgrid: false,
+    },
+  };
 
+  const correlationLayout = {
+    ...plotLayoutSeconds,
+    yaxis: { ...plotLayoutSeconds.yaxis, title: "Corr max" },
+    yaxis2: {
+      title: "Lag (ms)",
+      overlaying: "y",
+      side: "right",
+      color: "#ff8fab",
+      showgrid: false,
+    },
+  };
+
+  const bandpowerLayout = {
+    ...plotLayoutSeconds,
+    yaxis: { ...plotLayoutSeconds.yaxis, title: "HF ratio" },
+    yaxis2: {
+      title: "Entropy",
+      overlaying: "y",
+      side: "right",
+      color: "#7bd3a6",
+      showgrid: false,
+    },
+  };
+
+  const applyZoomToSecondsLayout = (layout, range) => {
+    if (!range) return layout;
+    return {
+      ...layout,
+      xaxis: {
+        ...layout.xaxis,
+        range: [range.start, range.end],
+      },
+    };
+  };
+
+  function buildMagnitudeLayout(saddleData, riderData, range) {
+    const values = [];
+    if (saddleData?.gyroMagnitude?.length) values.push(...saddleData.gyroMagnitude);
+    if (riderData?.gyroMagnitude?.length) values.push(...riderData.gyroMagnitude);
+    const finiteValues = values.filter((v) => Number.isFinite(v));
+    if (!finiteValues.length) return plotLayoutBase;
+    const min = Math.min(...finiteValues);
+    const max = Math.max(...finiteValues);
+    const span = max - min;
+    const pad = span > 0 ? span * 0.08 : Math.max(1, Math.abs(max) * 0.05);
+    return {
+      ...plotLayoutBase,
+      xaxis: {
+        ...plotLayoutBase.xaxis,
+        range: range ? [secondsToDate(range.start), secondsToDate(range.end)] : undefined,
+      },
+      yaxis: {
+        ...plotLayoutBase.yaxis,
+        range: [min - pad, max + pad],
+      },
+    };
+  }
+
+  const leftMagnitudeLayout = useMemo(
+    () => buildMagnitudeLayout(leftData?.saddle, leftData?.rider, zoomRange),
+    [leftData, zoomRange],
+  );
+  const rightMagnitudeLayout = useMemo(
+    () => buildMagnitudeLayout(rightData?.saddle, rightData?.rider, zoomRange),
+    [rightData, zoomRange],
+  );
+  const windowedLayoutWithZoom = useMemo(
+    () => applyZoomToSecondsLayout(windowedLayout, zoomRange),
+    [windowedLayout, zoomRange],
+  );
+  const correlationLayoutWithZoom = useMemo(
+    () => applyZoomToSecondsLayout(correlationLayout, zoomRange),
+    [correlationLayout, zoomRange],
+  );
+  const bandpowerLayoutWithZoom = useMemo(
+    () => applyZoomToSecondsLayout(bandpowerLayout, zoomRange),
+    [bandpowerLayout, zoomRange],
+  );
   const selectStyle = {
     width: "100%",
     padding: "8px 12px",
@@ -630,6 +1374,38 @@ export default function SampleComparison() {
         </div>
       </div>
 
+      {/* Zoom intervalle */}
+      <div style={{ display: "flex", gap: "12px", padding: "10px 16px", background: "#0f1419", borderRadius: "8px", alignItems: "center" }}>
+        <span style={{ fontSize: "12px", color: "#8b95a7" }}>Zoom (s)</span>
+        <input
+          type="number"
+          step="0.1"
+          placeholder="Debut"
+          value={zoomStart}
+          onChange={(e) => setZoomStart(e.target.value)}
+          style={{ width: "110px", padding: "6px 8px", background: "#1a1f2e", border: "1px solid #2a3042", borderRadius: "6px", color: "#e8edf8" }}
+        />
+        <input
+          type="number"
+          step="0.1"
+          placeholder="Fin"
+          value={zoomEnd}
+          onChange={(e) => setZoomEnd(e.target.value)}
+          style={{ width: "110px", padding: "6px 8px", background: "#1a1f2e", border: "1px solid #2a3042", borderRadius: "6px", color: "#e8edf8" }}
+        />
+        <button
+          type="button"
+          onClick={() => {
+            setZoomStart("");
+            setZoomEnd("");
+          }}
+          style={{ padding: "6px 12px", borderRadius: "6px", border: "1px solid #2a3042", background: "#1a1f2e", color: "#e8edf8", cursor: "pointer" }}
+        >
+          Reinitialiser
+        </button>
+        <span style={{ fontSize: "11px", color: "#6b7280" }}>Fenetre {Math.round(windowSeconds * 1000)}ms, pas {Math.round(stepSeconds * 1000)}ms</span>
+      </div>
+
       {/* Zone de vidéos */}
       <div style={{ display: "flex", gap: "12px", height: "280px", flexShrink: 0 }}>
         <div style={{ flex: 1, background: "#0f1419", borderRadius: "8px", display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden" }}>
@@ -669,114 +1445,76 @@ export default function SampleComparison() {
         </div>
       </div>
 
-      {/* Graphiques - deux colonnes gauche/droite, chacune avec 4 graphiques */}
-      <div style={{ display: "flex", gap: "12px", flex: 1, minHeight: "2400px" }}>
-        {/* Colonne GAUCHE - Sample Gauche */}
+      {/* Magnitudes selle + cavalier */}
+      <div style={{ display: "flex", gap: "12px", flex: 1 }}>
         <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "8px" }}>
           <h3 style={{ margin: 0, fontSize: "14px", color: "#8b95a7", textAlign: "center" }}>Sample Gauche</h3>
-          
-          {/* Acc Selle Gauche */}
-          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", flex: 1, display: "flex", flexDirection: "column" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
-              <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>Acc Selle (mg)</h4>
-              <AccCheckboxes traces={visibleAccTracesSaddle} setTraces={setVisibleAccTracesSaddle} />
-            </div>
-            {leftData?.saddle ? (
-              <Plot data={leftAccSaddlePlotData} layout={plotLayoutBase} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", minHeight: "320px", display: "flex", flexDirection: "column" }}>
+            <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>|ω| brut (selle + cavalier)</h4>
+            {leftMagnitudePlotData.length ? (
+              <Plot data={leftMagnitudePlotData} layout={leftMagnitudeLayout} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
             ) : (
               <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#6b7280", fontSize: "12px" }}>Aucun sample</div>
             )}
           </div>
-
-          {/* Acc Cavalier Gauche */}
-          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", flex: 1, display: "flex", flexDirection: "column" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
-              <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>Acc Cavalier (mg)</h4>
-              <AccCheckboxes traces={visibleAccTracesRider} setTraces={setVisibleAccTracesRider} />
-            </div>
-            {leftData?.rider ? (
-              <Plot data={leftAccRiderPlotData} layout={plotLayoutBase} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", minHeight: "280px", display: "flex", flexDirection: "column" }}>
+            <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>Stats fenetrees |ω| (P50/P90/P99, RMS, crest)</h4>
+            {leftWindowedTraces.length ? (
+              <Plot data={leftWindowedTraces} layout={windowedLayoutWithZoom} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
             ) : (
-              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#6b7280", fontSize: "12px" }}>Aucun sample</div>
+              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#6b7280", fontSize: "12px" }}>Stats indisponibles</div>
             )}
           </div>
-
-          {/* Gyro Selle Gauche */}
-          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", flex: 1, display: "flex", flexDirection: "column" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
-              <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>Gyro Selle (mdps)</h4>
-              <GyroCheckboxes traces={visibleGyroTracesSaddle} setTraces={setVisibleGyroTracesSaddle} />
-            </div>
-            {leftData?.saddle ? (
-              <Plot data={leftGyroSaddlePlotData} layout={plotLayoutBase} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", minHeight: "240px", display: "flex", flexDirection: "column" }}>
+            <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>Correlation glissante (lag ±150ms)</h4>
+            {leftCorrelationTraces.length ? (
+              <Plot data={leftCorrelationTraces} layout={correlationLayoutWithZoom} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
             ) : (
-              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#6b7280", fontSize: "12px" }}>Aucun sample</div>
+              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#6b7280", fontSize: "12px" }}>Correlation indisponible</div>
             )}
           </div>
-
-          {/* Gyro Cavalier Gauche */}
-          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", flex: 1, display: "flex", flexDirection: "column" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
-              <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>Gyro Cavalier (mdps)</h4>
-              <GyroCheckboxes traces={visibleGyroTracesRider} setTraces={setVisibleGyroTracesRider} />
-            </div>
-            {leftData?.rider ? (
-              <Plot data={leftGyroRiderPlotData} layout={plotLayoutBase} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", minHeight: "240px", display: "flex", flexDirection: "column" }}>
+            <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>Bandpower + entropie (HF ratio)</h4>
+            {leftBandTraces.length ? (
+              <Plot data={leftBandTraces} layout={bandpowerLayoutWithZoom} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
             ) : (
-              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#6b7280", fontSize: "12px" }}>Aucun sample</div>
+              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#6b7280", fontSize: "12px" }}>Bandpower indisponible</div>
             )}
           </div>
         </div>
 
-        {/* Colonne DROITE - Sample Droit */}
         <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "8px" }}>
           <h3 style={{ margin: 0, fontSize: "14px", color: "#8b95a7", textAlign: "center" }}>Sample Droit</h3>
-          
-          {/* Acc Selle Droit */}
-          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", flex: 1, display: "flex", flexDirection: "column" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
-              <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>Acc Selle (mg)</h4>
-            </div>
-            {rightData?.saddle ? (
-              <Plot data={rightAccSaddlePlotData} layout={plotLayoutBase} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", minHeight: "320px", display: "flex", flexDirection: "column" }}>
+            <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>|ω| brut (selle + cavalier)</h4>
+            {rightMagnitudePlotData.length ? (
+              <Plot data={rightMagnitudePlotData} layout={rightMagnitudeLayout} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
             ) : (
               <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#6b7280", fontSize: "12px" }}>Aucun sample</div>
             )}
           </div>
-
-          {/* Acc Cavalier Droit */}
-          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", flex: 1, display: "flex", flexDirection: "column" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
-              <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>Acc Cavalier (mg)</h4>
-            </div>
-            {rightData?.rider ? (
-              <Plot data={rightAccRiderPlotData} layout={plotLayoutBase} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", minHeight: "280px", display: "flex", flexDirection: "column" }}>
+            <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>Stats fenetrees |ω| (P50/P90/P99, RMS, crest)</h4>
+            {rightWindowedTraces.length ? (
+              <Plot data={rightWindowedTraces} layout={windowedLayoutWithZoom} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
             ) : (
-              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#6b7280", fontSize: "12px" }}>Aucun sample</div>
+              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#6b7280", fontSize: "12px" }}>Stats indisponibles</div>
             )}
           </div>
-
-          {/* Gyro Selle Droit */}
-          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", flex: 1, display: "flex", flexDirection: "column" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
-              <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>Gyro Selle (mdps)</h4>
-            </div>
-            {rightData?.saddle ? (
-              <Plot data={rightGyroSaddlePlotData} layout={plotLayoutBase} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", minHeight: "240px", display: "flex", flexDirection: "column" }}>
+            <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>Correlation glissante (lag ±150ms)</h4>
+            {rightCorrelationTraces.length ? (
+              <Plot data={rightCorrelationTraces} layout={correlationLayoutWithZoom} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
             ) : (
-              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#6b7280", fontSize: "12px" }}>Aucun sample</div>
+              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#6b7280", fontSize: "12px" }}>Correlation indisponible</div>
             )}
           </div>
-
-          {/* Gyro Cavalier Droit */}
-          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", flex: 1, display: "flex", flexDirection: "column" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
-              <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>Gyro Cavalier (mdps)</h4>
-            </div>
-            {rightData?.rider ? (
-              <Plot data={rightGyroRiderPlotData} layout={plotLayoutBase} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "8px", minHeight: "240px", display: "flex", flexDirection: "column" }}>
+            <h4 style={{ margin: 0, fontSize: "12px", color: "#e8edf8" }}>Bandpower + entropie (HF ratio)</h4>
+            {rightBandTraces.length ? (
+              <Plot data={rightBandTraces} layout={bandpowerLayoutWithZoom} config={{ displaylogo: false, responsive: true }} style={{ width: "100%", flex: 1 }} useResizeHandler plotly={Plotly} />
             ) : (
-              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#6b7280", fontSize: "12px" }}>Aucun sample</div>
+              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#6b7280", fontSize: "12px" }}>Bandpower indisponible</div>
             )}
           </div>
         </div>
