@@ -854,8 +854,11 @@ ipcMain.handle("cloud:savePhaseMotifs", async (_event, {
       .select("id");
 
     if (error) {
+      const axisHint = String(error.message || "").includes("phase_motifs_axis_check")
+        ? " | Migration SQL: alter table public.phase_motifs drop constraint if exists phase_motifs_axis_check; alter table public.phase_motifs add constraint phase_motifs_axis_check check (axis in ('x','y','z','a'));"
+        : "";
       throw new Error(
-        `${error.message} (assure-toi que la table 'phase_motifs' existe avec colonnes compatibles)`
+        `${error.message} (assure-toi que la table 'phase_motifs' existe avec colonnes compatibles)${axisHint}`
       );
     }
 
@@ -893,5 +896,43 @@ ipcMain.handle("cloud:listPhaseMotifs", async (_event, { phaseLabel, axis } = {}
   } catch (error) {
     console.error("[cloud:listPhaseMotifs] error:", error);
     return { success: false, error: error.message, motifs: [] };
+  }
+});
+
+// Supprimer un motif de la bibliothèque
+ipcMain.handle("cloud:deletePhaseMotif", async (_event, { motifId }) => {
+  try {
+    if (!motifId) throw new Error("motifId manquant");
+    const supabase = await getSupabase();
+    const { error } = await supabase.from("phase_motifs").delete().eq("id", motifId);
+    if (error) throw new Error(error.message);
+    return { success: true };
+  } catch (error) {
+    console.error("[cloud:deletePhaseMotif] error:", error);
+    return { success: false, error: error.message };
+  }
+});
+
+// Supprimer tous les motifs de la bibliothèque
+ipcMain.handle("cloud:deleteAllPhaseMotifs", async () => {
+  try {
+    const supabase = await getSupabase();
+
+    const { data: existing, error: listError } = await supabase
+      .from("phase_motifs")
+      .select("id")
+      .limit(5000);
+    if (listError) throw new Error(listError.message);
+
+    const ids = (existing || []).map((row) => row.id).filter(Boolean);
+    if (!ids.length) return { success: true, count: 0 };
+
+    const { error } = await supabase.from("phase_motifs").delete().in("id", ids);
+    if (error) throw new Error(error.message);
+
+    return { success: true, count: ids.length };
+  } catch (error) {
+    console.error("[cloud:deleteAllPhaseMotifs] error:", error);
+    return { success: false, error: error.message };
   }
 });

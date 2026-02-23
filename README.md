@@ -158,6 +158,13 @@ create table if not exists phase_motifs (
    metadata jsonb,
    created_at timestamptz default now()
 );
+
+alter table public.phase_motifs
+   drop constraint if exists phase_motifs_axis_check;
+
+alter table public.phase_motifs
+   add constraint phase_motifs_axis_check
+   check (axis in ('x', 'y', 'z', 'a'));
 ```
 
 ### Analyse Python (STUMPY)

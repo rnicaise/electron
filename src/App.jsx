@@ -2,6 +2,7 @@ import { useState } from "react";
 import PhaseIdentification from "./PhaseIdentification";
 import SampleComparison from "./SampleComparison";
 import CloudSamples from "./CloudSamples";
+import CloudMotifs from "./CloudMotifs";
 import AlogoDetection from "./AlogoDetection";
 import AnalyseAdhoc from "./AnalyseAdhoc";
 import freejumpLogo from "./assets/logo.svg";
@@ -54,6 +55,12 @@ function App() {
         >
           Echantillons en ligne
         </button>
+        <button
+          className={`app-tab ${activeTab === "motifs" ? "active" : ""}`}
+          onClick={() => setActiveTab("motifs")}
+        >
+          Motifs en ligne
+        </button>
       </div>
 
       <div className="app-tab-content">
@@ -62,6 +69,7 @@ function App() {
         {activeTab === "alogo" && <AlogoDetection />}
         {activeTab === "adhoc" && <AnalyseAdhoc />}
         {activeTab === "cloud" && <CloudSamples />}
+        {activeTab === "motifs" && <CloudMotifs />}
       </div>
     </div>
   );

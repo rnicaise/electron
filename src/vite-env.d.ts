@@ -45,7 +45,7 @@ declare global {
           metadata?: Record<string, unknown>
         }>
         params: {
-          axis: "x" | "y" | "z"
+          axis: "x" | "y" | "z" | "a"
           fmin: number
           fmax: number
           windowSize: number
@@ -54,7 +54,7 @@ declare global {
       }) => Promise<{ success: boolean; count?: number; error?: string }>
       cloudListPhaseMotifs: (opts?: {
         phaseLabel?: "pas" | "trot" | "galop"
-        axis?: "x" | "y" | "z"
+        axis?: "x" | "y" | "z" | "a"
       }) => Promise<{
         success: boolean
         motifs?: Array<{
@@ -62,12 +62,23 @@ declare global {
           phase_label: "pas" | "trot" | "galop"
           motif_vector: number[]
           window_size: number
-          axis: "x" | "y" | "z"
+          axis: "x" | "y" | "z" | "a"
           fmin?: number
           fmax?: number
           match_threshold?: number
           occurrence_count?: number
         }>
+        error?: string
+      }>
+      cloudDeletePhaseMotif: (opts: {
+        motifId: string
+      }) => Promise<{
+        success: boolean
+        error?: string
+      }>
+      cloudDeleteAllPhaseMotifs: () => Promise<{
+        success: boolean
+        count?: number
         error?: string
       }>
     }

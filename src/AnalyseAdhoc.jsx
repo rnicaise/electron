@@ -3,8 +3,8 @@ import Plot from "react-plotly.js";
 import Papa from "papaparse";
 
 const STEPS = [
-  "1. Signaux bruts + passe-bande",
-  "2. Étape à définir",
+  "1. Analyse et extraction de motifs",
+  "2. Analyse de bande",
   "3. Étape à définir",
   "4. Étape à définir",
   "5. Étape à définir",
@@ -13,6 +13,11 @@ const STEPS = [
 ];
 
 const MOTIF_COLORS = ["#ff4d6d", "#ffd166", "#06d6a0"];
+const PHASE_COLORS = { pas: "#2f8cff", trot: "#ffd166", galop: "#ef476f" };
+const NATIVE_FMIN_HZ = 0.01;
+const NATIVE_FMAX_HZ = 100;
+const DEFAULT_RMS_RATIO_MIN = 0.6;
+const DEFAULT_RMS_RATIO_MAX = 1.8;
 
 const normalizeFieldKey = (value) =>
   String(value || "")
@@ -285,24 +290,117 @@ const bestSlidingDistance = (signal, template) => {
   return best;
 };
 
-const countSlidingMatches = (signal, template, threshold) => {
+const computeAcRms = (values) => {
+  if (!values?.length) return 0;
+  const mean = values.reduce((acc, value) => acc + value, 0) / values.length;
+  const meanSquareAc = values.reduce((acc, value) => {
+    const centered = value - mean;
+    return acc + centered * centered;
+  }, 0) / values.length;
+  return Math.sqrt(Math.max(meanSquareAc, 0));
+};
+
+const computePeakToPeak = (values) => {
+  if (!values?.length) return 0;
+  let minValue = Number.POSITIVE_INFINITY;
+  let maxValue = Number.NEGATIVE_INFINITY;
+  values.forEach((value) => {
+    if (value < minValue) minValue = value;
+    if (value > maxValue) maxValue = value;
+  });
+  return maxValue - minValue;
+};
+
+const findSlidingMatchStarts = (
+  signal,
+  template,
+  threshold,
+  {
+    enableAmplitudeGate = false,
+    minRmsRatio = DEFAULT_RMS_RATIO_MIN,
+    maxRmsRatio = DEFAULT_RMS_RATIO_MAX,
+  } = {},
+) => {
   const windowSize = template.length;
-  if (!signal?.length || windowSize < 2 || signal.length < windowSize) return 0;
+  if (!signal?.length || windowSize < 2 || signal.length < windowSize) return [];
   const templateNorm = zNormalize(template);
+  const templateAcRms = computeAcRms(template);
+  const templateP2P = computePeakToPeak(template);
+  const safeMin = Math.max(0.01, Number(minRmsRatio) || DEFAULT_RMS_RATIO_MIN);
+  const safeMax = Math.max(safeMin, Number(maxRmsRatio) || DEFAULT_RMS_RATIO_MAX);
   const step = Math.max(1, Math.floor(windowSize / 2));
-  let count = 0;
+  const starts = [];
   let start = 0;
   while (start <= signal.length - windowSize) {
-    const currentNorm = zNormalize(signal.slice(start, start + windowSize));
+    const currentSlice = signal.slice(start, start + windowSize);
+    const currentNorm = zNormalize(currentSlice);
     const distance = euclideanDistance(templateNorm, currentNorm);
     if (distance <= threshold) {
-      count += 1;
-      start += step;
+      let accepted = true;
+      if (enableAmplitudeGate) {
+        const currentAcRms = computeAcRms(currentSlice);
+        const currentP2P = computePeakToPeak(currentSlice);
+
+        const rmsRatio = templateAcRms > 1e-9 ? currentAcRms / templateAcRms : 1;
+        const p2pRatio = templateP2P > 1e-9 ? currentP2P / templateP2P : 1;
+
+        const rmsOk = Number.isFinite(rmsRatio) && rmsRatio >= safeMin && rmsRatio <= safeMax;
+        const p2pOk = Number.isFinite(p2pRatio) && p2pRatio >= safeMin && p2pRatio <= safeMax;
+        accepted = rmsOk && p2pOk;
+      }
+      if (accepted) {
+        starts.push(start);
+        start += step;
+      } else {
+        start += 1;
+      }
     } else {
       start += 1;
     }
   }
-  return count;
+  return starts;
+};
+
+const findHighAmplitudeStarts = (
+  signal,
+  template,
+  threshold,
+  {
+    minRmsRatio = DEFAULT_RMS_RATIO_MIN,
+    maxRmsRatio = DEFAULT_RMS_RATIO_MAX,
+  } = {},
+) => {
+  const windowSize = template.length;
+  if (!signal?.length || windowSize < 2 || signal.length < windowSize) return [];
+  const templateNorm = zNormalize(template);
+  const templateAcRms = computeAcRms(template);
+  const templateP2P = computePeakToPeak(template);
+  const safeMin = Math.max(0.01, Number(minRmsRatio) || DEFAULT_RMS_RATIO_MIN);
+  const safeMax = Math.max(safeMin, Number(maxRmsRatio) || DEFAULT_RMS_RATIO_MAX);
+
+  const starts = [];
+  for (let start = 0; start <= signal.length - windowSize; start += 1) {
+    const currentSlice = signal.slice(start, start + windowSize);
+    const currentNorm = zNormalize(currentSlice);
+    const distance = euclideanDistance(templateNorm, currentNorm);
+    if (distance > threshold) continue;
+
+    const currentAcRms = computeAcRms(currentSlice);
+    const currentP2P = computePeakToPeak(currentSlice);
+    const rmsRatio = templateAcRms > 1e-9 ? currentAcRms / templateAcRms : 1;
+    const p2pRatio = templateP2P > 1e-9 ? currentP2P / templateP2P : 1;
+
+    const tooHigh = (Number.isFinite(rmsRatio) && rmsRatio > safeMax)
+      || (Number.isFinite(p2pRatio) && p2pRatio > safeMax);
+    const tooLow = (Number.isFinite(rmsRatio) && rmsRatio < safeMin)
+      || (Number.isFinite(p2pRatio) && p2pRatio < safeMin);
+
+    if (tooHigh && !tooLow) {
+      starts.push(start);
+    }
+  }
+
+  return starts;
 };
 
 export default function AnalyseAdhoc() {
@@ -320,9 +418,9 @@ export default function AnalyseAdhoc() {
   const [syncInfo, setSyncInfo] = useState("");
 
   const [filterEnabled, setFilterEnabled] = useState(true);
-  const [freqMin, setFreqMin] = useState(0.5);
-  const [freqMax, setFreqMax] = useState(12);
-  const [selectedAxis, setSelectedAxis] = useState("x");
+  const [freqMin, setFreqMin] = useState(NATIVE_FMIN_HZ);
+  const [freqMax, setFreqMax] = useState(NATIVE_FMAX_HZ);
+  const [selectedAxis, setSelectedAxis] = useState("a");
   const [stumpyWindowSize, setStumpyWindowSize] = useState(80);
   const [stumpyLoading, setStumpyLoading] = useState(false);
   const [stumpyResult, setStumpyResult] = useState(null);
@@ -331,7 +429,11 @@ export default function AnalyseAdhoc() {
   const [phaseLabelForLibrary, setPhaseLabelForLibrary] = useState("trot");
   const [libraryBusy, setLibraryBusy] = useState(false);
   const [libraryInfo, setLibraryInfo] = useState("");
-  const [libraryTestResult, setLibraryTestResult] = useState(null);
+  const [bandAnalysisResult, setBandAnalysisResult] = useState(null);
+  const [bandPhaseFilter, setBandPhaseFilter] = useState("all");
+  const [amplitudeGateEnabled, setAmplitudeGateEnabled] = useState(true);
+  const [rmsRatioMin, setRmsRatioMin] = useState(DEFAULT_RMS_RATIO_MIN);
+  const [rmsRatioMax, setRmsRatioMax] = useState(DEFAULT_RMS_RATIO_MAX);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -488,12 +590,19 @@ export default function AnalyseAdhoc() {
     const riderRate = riderData.sampleRate || 100;
     const saddleRate = saddleData.sampleRate || 100;
 
-    const axisKey = selectedAxis === "y" ? "accY" : selectedAxis === "z" ? "accZ" : "accX";
+    const axisKey = selectedAxis === "y"
+      ? "accY"
+      : selectedAxis === "z"
+        ? "accZ"
+        : "magnitude";
     const riderAxisRaw = riderData[axisKey] || [];
     const saddleAxisRaw = saddleData[axisKey] || [];
 
-    const riderAcc = filterEnabled ? applyBandpassFilter(riderAxisRaw, riderRate, freqMin, freqMax) : riderAxisRaw;
-    const saddleAcc = filterEnabled ? applyBandpassFilter(saddleAxisRaw, saddleRate, freqMin, freqMax) : saddleAxisRaw;
+    const safeFmin = Math.max(NATIVE_FMIN_HZ, Number.isFinite(freqMin) ? freqMin : NATIVE_FMIN_HZ);
+    const safeFmax = Math.max(safeFmin + 0.01, Math.min(NATIVE_FMAX_HZ, Number.isFinite(freqMax) ? freqMax : NATIVE_FMAX_HZ));
+
+    const riderAcc = filterEnabled ? applyBandpassFilter(riderAxisRaw, riderRate, safeFmin, safeFmax) : riderAxisRaw;
+    const saddleAcc = filterEnabled ? applyBandpassFilter(saddleAxisRaw, saddleRate, safeFmin, safeFmax) : saddleAxisRaw;
 
     return { riderAcc, saddleAcc };
   }, [riderData, saddleData, filterEnabled, freqMin, freqMax, selectedAxis]);
@@ -529,7 +638,7 @@ export default function AnalyseAdhoc() {
     setStumpyError("");
     setStumpyResult(null);
     setLibraryInfo("");
-    setLibraryTestResult(null);
+    setBandAnalysisResult(null);
 
     if (!window.electronAPI?.runStumpyAnalysis) {
       setStumpyError("API STUMPY indisponible. Vérifie preload/main et redémarre Electron.");
@@ -629,7 +738,7 @@ export default function AnalyseAdhoc() {
     }
   };
 
-  const testCurrentPhaseAgainstLibrary = async () => {
+  const analyzeBandAgainstLibrary = async () => {
     setLibraryInfo("");
     if (!window.electronAPI?.cloudListPhaseMotifs) {
       setLibraryInfo("API cloudListPhaseMotifs indisponible");
@@ -649,12 +758,15 @@ export default function AnalyseAdhoc() {
       const motifs = response.motifs || [];
       if (!motifs.length) {
         setLibraryInfo("Aucun motif enregistré pour cet axe");
-        setLibraryTestResult(null);
+        setBandAnalysisResult(null);
         return;
       }
 
       const scores = { pas: 0, trot: 0, galop: 0 };
       const matchedByPhase = { pas: 0, trot: 0, galop: 0 };
+      const motifMatches = [];
+      const highAmplitudeFlags = [];
+      const covered = new Array(signal.length).fill(false);
 
       motifs.forEach((motif) => {
         const label = String(motif.phase_label || "").toLowerCase();
@@ -665,35 +777,158 @@ export default function AnalyseAdhoc() {
 
         const bestDistance = bestSlidingDistance(signal, motifVector);
         const threshold = Number(motif.match_threshold ?? 2);
-        const matches = countSlidingMatches(signal, motifVector, threshold);
+        const starts = findSlidingMatchStarts(signal, motifVector, threshold, {
+          enableAmplitudeGate: amplitudeGateEnabled,
+          minRmsRatio: rmsRatioMin,
+          maxRmsRatio: rmsRatioMax,
+        });
+        const matches = starts.length;
         if (matches <= 0) return;
 
         const weight = 1 + Math.log1p(Number(motif.occurrence_count ?? 1));
         const contribution = (matches * weight) / (1 + bestDistance);
         scores[label] += contribution;
         matchedByPhase[label] += matches;
+
+        starts.forEach((start) => {
+          for (let idx = start; idx < Math.min(signal.length, start + motifVector.length); idx += 1) {
+            covered[idx] = true;
+          }
+        });
+
+        motifMatches.push({
+          id: motif.id,
+          phaseLabel: label,
+          axis: motif.axis,
+          distance: bestDistance,
+          threshold,
+          matchCount: matches,
+          starts,
+          windowSize: motifVector.length,
+          motifVector,
+          occurrenceCount: Number(motif.occurrence_count ?? 0),
+        });
+
+        if (label === "galop" && amplitudeGateEnabled) {
+          const highStarts = findHighAmplitudeStarts(signal, motifVector, threshold, {
+            minRmsRatio: rmsRatioMin,
+            maxRmsRatio: rmsRatioMax,
+          });
+          if (highStarts.length) {
+            highAmplitudeFlags.push({
+              motifId: motif.id,
+              starts: highStarts,
+              windowSize: motifVector.length,
+            });
+          }
+        }
       });
+
+      motifMatches.sort((a, b) => b.matchCount - a.matchCount || a.distance - b.distance);
 
       const ordered = Object.entries(scores).sort((a, b) => b[1] - a[1]);
       const [predictedLabel, predictedScore] = ordered[0] || ["inconnu", 0];
       const secondScore = ordered[1]?.[1] || 0;
       const confidence = predictedScore > 0 ? predictedScore / (predictedScore + secondScore + 1e-9) : 0;
+      const coveredCount = covered.filter(Boolean).length;
+      const coverageRatio = signal.length > 0 ? coveredCount / signal.length : 0;
 
-      setLibraryTestResult({
+      setBandAnalysisResult({
         predictedLabel,
         confidence,
         scores,
         matchedByPhase,
         motifCount: motifs.length,
+        matchedMotifs: motifMatches,
+        coverageRatio,
+        highAmplitudeFlags,
+        amplitudeGate: {
+          enabled: amplitudeGateEnabled,
+          min: rmsRatioMin,
+          max: rmsRatioMax,
+        },
       });
       setLibraryInfo(`Analyse terminée sur ${motifs.length} motifs de la bibliothèque`);
     } catch (e) {
       setLibraryInfo(`❌ ${e.message || "Erreur test bibliothèque"}`);
-      setLibraryTestResult(null);
+      setBandAnalysisResult(null);
     } finally {
       setLibraryBusy(false);
     }
   };
+
+  const bandOverlayTraces = useMemo(() => {
+    if (!bandAnalysisResult?.matchedMotifs?.length || !saddleData?.times?.length || !filtered?.saddleAcc?.length) {
+      return [];
+    }
+
+    const filteredMatches = bandAnalysisResult.matchedMotifs.filter((match) =>
+      bandPhaseFilter === "all" ? true : match.phaseLabel === bandPhaseFilter,
+    );
+
+    const tracesByPhase = {
+      pas: { x: [], y: [] },
+      trot: { x: [], y: [] },
+      galop: { x: [], y: [] },
+    };
+
+    filteredMatches.forEach((match) => {
+      const phase = match.phaseLabel;
+      if (!tracesByPhase[phase]) return;
+      match.starts.forEach((start) => {
+        const end = start + match.windowSize;
+        const xSlice = saddleData.times.slice(start, end).map(toDate);
+        const ySlice = filtered.saddleAcc.slice(start, end);
+        if (xSlice.length !== match.windowSize || ySlice.length !== match.windowSize) return;
+        tracesByPhase[phase].x.push(...xSlice, null);
+        tracesByPhase[phase].y.push(...ySlice, null);
+      });
+    });
+
+    return Object.entries(tracesByPhase)
+      .filter(([, data]) => data.x.length > 0)
+      .map(([phase, data]) => ({
+        x: data.x,
+        y: data.y,
+        type: "scatter",
+        mode: "lines",
+        name: `Zones ${phase}`,
+        line: { color: PHASE_COLORS[phase], width: 3 },
+        opacity: 0.9,
+      }));
+  }, [bandAnalysisResult, bandPhaseFilter, saddleData, filtered]);
+
+  const highAmplitudeFlagTrace = useMemo(() => {
+    if (!bandAnalysisResult?.highAmplitudeFlags?.length || !saddleData?.times?.length || !filtered?.saddleAcc?.length) {
+      return null;
+    }
+
+    const x = [];
+    const y = [];
+
+    bandAnalysisResult.highAmplitudeFlags.forEach((flag) => {
+      flag.starts.forEach((start) => {
+        const end = start + flag.windowSize;
+        const xSlice = saddleData.times.slice(start, end).map(toDate);
+        const ySlice = filtered.saddleAcc.slice(start, end);
+        if (xSlice.length !== flag.windowSize || ySlice.length !== flag.windowSize) return;
+        x.push(...xSlice, null);
+        y.push(...ySlice, null);
+      });
+    });
+
+    if (!x.length || !y.length) return null;
+
+    return {
+      x,
+      y,
+      type: "scatter",
+      mode: "lines",
+      name: "⚠ RMS > galop attendu",
+      line: { color: "#ffffff", width: 2, dash: "dot" },
+      opacity: 0.9,
+    };
+  }, [bandAnalysisResult, saddleData, filtered]);
 
   const topMotifPlots = useMemo(() => {
     if (!stumpyResult?.topMotifs?.length || !stumpyInput?.left?.length || !stumpyInput?.right?.length) return [];
@@ -856,16 +1091,32 @@ export default function AnalyseAdhoc() {
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
               fmin (Hz)
-              <input type="number" step="0.1" value={freqMin} onChange={(e) => setFreqMin(Number(e.target.value))} style={selectStyle} />
+              <input
+                type="number"
+                min={NATIVE_FMIN_HZ}
+                max={NATIVE_FMAX_HZ}
+                step="0.01"
+                value={freqMin}
+                onChange={(e) => setFreqMin(Number(e.target.value))}
+                style={selectStyle}
+              />
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
               fmax (Hz)
-              <input type="number" step="0.1" value={freqMax} onChange={(e) => setFreqMax(Number(e.target.value))} style={selectStyle} />
+              <input
+                type="number"
+                min={NATIVE_FMIN_HZ}
+                max={NATIVE_FMAX_HZ}
+                step="0.01"
+                value={freqMax}
+                onChange={(e) => setFreqMax(Number(e.target.value))}
+                style={selectStyle}
+              />
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
               Axe acc
               <select value={selectedAxis} onChange={(e) => setSelectedAxis(e.target.value)} style={selectStyle}>
-                <option value="x">X</option>
+                <option value="a">A (magnitude)</option>
                 <option value="y">Y</option>
                 <option value="z">Z</option>
               </select>
@@ -913,7 +1164,7 @@ export default function AnalyseAdhoc() {
               </button>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "minmax(120px, 180px) auto auto", gap: "8px", alignItems: "end" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(120px, 180px) auto", gap: "8px", alignItems: "end" }}>
               <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
                 Phase pour bibliothèque
                 <select value={phaseLabelForLibrary} onChange={(e) => setPhaseLabelForLibrary(e.target.value)} style={selectStyle}>
@@ -938,38 +1189,13 @@ export default function AnalyseAdhoc() {
               >
                 Enregistrer motifs (cloud)
               </button>
-              <button
-                type="button"
-                onClick={testCurrentPhaseAgainstLibrary}
-                disabled={libraryBusy || !hasStep1Data}
-                style={{
-                  height: "38px",
-                  padding: "8px 14px",
-                  borderRadius: "6px",
-                  border: "1px solid #2a3042",
-                  background: libraryBusy || !hasStep1Data ? "#1a1f2e" : "#2f8cff",
-                  color: "#e8edf8",
-                  cursor: libraryBusy || !hasStep1Data ? "not-allowed" : "pointer",
-                }}
-              >
-                Tester phase vs bibliothèque
-              </button>
             </div>
 
             {libraryInfo && <div style={{ fontSize: "12px", color: "#8b95a7" }}>{libraryInfo}</div>}
 
-            {libraryTestResult && (
-              <div style={{ fontSize: "12px", color: "#8b95a7", display: "grid", gap: "4px" }}>
-                <div>🏁 Prédiction: <strong>{libraryTestResult.predictedLabel}</strong> (confiance {(libraryTestResult.confidence * 100).toFixed(1)}%)</div>
-                <div>Motifs comparés: {libraryTestResult.motifCount}</div>
-                <div>Scores — pas: {libraryTestResult.scores.pas.toFixed(2)} | trot: {libraryTestResult.scores.trot.toFixed(2)} | galop: {libraryTestResult.scores.galop.toFixed(2)}</div>
-                <div>Occurrences matchées — pas: {libraryTestResult.matchedByPhase.pas} | trot: {libraryTestResult.matchedByPhase.trot} | galop: {libraryTestResult.matchedByPhase.galop}</div>
-              </div>
-            )}
-
             {!stumpyResult && !stumpyError && (
               <div style={{ fontSize: "12px", color: "#8b95a7" }}>
-                Utilise les signaux filtrés `acc{selectedAxis.toUpperCase()}` pour une AB-join STUMPY (selle vs cavalier).
+                Utilise les signaux filtrés `{selectedAxis === "a" ? "A (magnitude)" : `acc${selectedAxis.toUpperCase()}`}` pour une AB-join STUMPY (selle vs cavalier).
               </div>
             )}
 
@@ -1046,8 +1272,8 @@ export default function AnalyseAdhoc() {
                 data={[
                   {
                     x: saddleData.times.map(toDate),
-                    y: selectedAxis === "y" ? saddleData.accY : selectedAxis === "z" ? saddleData.accZ : saddleData.accX,
-                    name: `Selle acc${selectedAxis.toUpperCase()} brut`,
+                    y: selectedAxis === "y" ? saddleData.accY : selectedAxis === "z" ? saddleData.accZ : saddleData.magnitude,
+                    name: selectedAxis === "a" ? "Selle A brut" : `Selle acc${selectedAxis.toUpperCase()} brut`,
                     type: "scatter",
                     mode: "lines",
                     line: { color: "#2f8cff" },
@@ -1055,7 +1281,7 @@ export default function AnalyseAdhoc() {
                   { x: saddleData.times.map(toDate), y: filtered.saddleAcc, name: "Selle acc filtré", type: "scatter", mode: "lines", line: { color: "#8ef4af" } },
                   ...motifOverlayTraces.saddleTraces,
                 ]}
-                layout={{ ...baseLayout, title: `Étape 1A — Selle: acc${selectedAxis.toUpperCase()} brut vs filtré`, yaxis: { title: `acc${selectedAxis.toUpperCase()}`, gridcolor: "#2a3042" } }}
+                layout={{ ...baseLayout, title: `Étape 1A — Selle: ${selectedAxis === "a" ? "A (magnitude)" : `acc${selectedAxis.toUpperCase()}`} brut vs filtré`, yaxis: { title: selectedAxis === "a" ? "A" : `acc${selectedAxis.toUpperCase()}`, gridcolor: "#2a3042" } }}
                 style={{ width: "100%" }}
                 config={{ displaylogo: false, responsive: true }}
               />
@@ -1064,15 +1290,15 @@ export default function AnalyseAdhoc() {
                 data={[
                   {
                     x: riderTimesAligned.map(toDate),
-                    y: selectedAxis === "y" ? riderData.accY : selectedAxis === "z" ? riderData.accZ : riderData.accX,
-                    name: `Cavalier acc${selectedAxis.toUpperCase()} brut`,
+                    y: selectedAxis === "y" ? riderData.accY : selectedAxis === "z" ? riderData.accZ : riderData.magnitude,
+                    name: selectedAxis === "a" ? "Cavalier A brut" : `Cavalier acc${selectedAxis.toUpperCase()} brut`,
                     type: "scatter",
                     mode: "lines",
                     line: { color: "#ffb84d" },
                   },
                   { x: riderTimesAligned.map(toDate), y: filtered.riderAcc, name: "Cavalier acc filtré", type: "scatter", mode: "lines", line: { color: "#f9844a" } },
                 ]}
-                layout={{ ...baseLayout, title: `Étape 1B — Cavalier: acc${selectedAxis.toUpperCase()} brut vs filtré (recalé JSON)`, yaxis: { title: `acc${selectedAxis.toUpperCase()}`, gridcolor: "#2a3042" } }}
+                layout={{ ...baseLayout, title: `Étape 1B — Cavalier: ${selectedAxis === "a" ? "A (magnitude)" : `acc${selectedAxis.toUpperCase()}`} brut vs filtré (recalé JSON)`, yaxis: { title: selectedAxis === "a" ? "A" : `acc${selectedAxis.toUpperCase()}`, gridcolor: "#2a3042" } }}
                 style={{ width: "100%" }}
                 config={{ displaylogo: false, responsive: true }}
               />
@@ -1083,6 +1309,146 @@ export default function AnalyseAdhoc() {
             <div style={{ background: "#0f1419", borderRadius: "8px", padding: "12px" }}>
               <div style={{ fontSize: "12px", color: "#8b95a7", marginBottom: "8px" }}>Vidéo: {videoPath.split("/").pop()}</div>
               <video controls src={videoUrl} style={{ width: "100%", maxHeight: "360px", objectFit: "contain", background: "#000" }} />
+            </div>
+          )}
+        </>
+      ) : activeStep === 1 ? (
+        <>
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "12px", display: "grid", gridTemplateColumns: "minmax(220px, 320px) auto auto", gap: "8px", alignItems: "end" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              Filtre phase affichée
+              <select value={bandPhaseFilter} onChange={(e) => setBandPhaseFilter(e.target.value)} style={selectStyle}>
+                <option value="all">Toutes</option>
+                <option value="pas">Pas</option>
+                <option value="trot">Trot</option>
+                <option value="galop">Galop</option>
+              </select>
+            </label>
+
+            <button
+              type="button"
+              onClick={analyzeBandAgainstLibrary}
+              disabled={libraryBusy || !hasStep1Data}
+              style={{
+                height: "38px",
+                padding: "8px 14px",
+                borderRadius: "6px",
+                border: "1px solid #2a3042",
+                background: libraryBusy || !hasStep1Data ? "#1a1f2e" : "#2f8cff",
+                color: "#e8edf8",
+                cursor: libraryBusy || !hasStep1Data ? "not-allowed" : "pointer",
+              }}
+            >
+              {libraryBusy ? "Analyse..." : "Analyser motifs de la bibliothèque"}
+            </button>
+
+            <div style={{ fontSize: "12px", color: "#8b95a7" }}>
+              Axe {selectedAxis.toUpperCase()} • fmin {freqMin} Hz • fmax {freqMax} Hz
+            </div>
+          </div>
+
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "12px", display: "grid", gridTemplateColumns: "minmax(180px, 220px) minmax(120px, 180px) minmax(120px, 180px)", gap: "8px", alignItems: "end" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              RMS amplitude gate
+              <input type="checkbox" checked={amplitudeGateEnabled} onChange={(e) => setAmplitudeGateEnabled(e.target.checked)} />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              RMS ratio min
+              <input type="number" min="0.01" step="0.01" value={rmsRatioMin} onChange={(e) => setRmsRatioMin(Number(e.target.value))} style={selectStyle} />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              RMS ratio max
+              <input type="number" min="0.01" step="0.01" value={rmsRatioMax} onChange={(e) => setRmsRatioMax(Number(e.target.value))} style={selectStyle} />
+            </label>
+          </div>
+
+          {libraryInfo && (
+            <div style={{ background: "#0f1419", borderRadius: "8px", padding: "10px", color: "#8b95a7", fontSize: "12px" }}>
+              {libraryInfo}
+            </div>
+          )}
+
+          {!hasStep1Data && (
+            <div style={{ background: "#0f1419", borderRadius: "8px", padding: "14px", color: "#8b95a7" }}>
+              Charge d'abord un échantillon (selle/cavalier) pour lancer l'analyse de bande.
+            </div>
+          )}
+
+          {hasStep1Data && (
+            <Plot
+              data={[
+                {
+                  x: saddleData.times.map(toDate),
+                  y: filtered.saddleAcc,
+                  name: `Selle ${selectedAxis === "a" ? "A" : `acc${selectedAxis.toUpperCase()}`} filtré`,
+                  type: "scatter",
+                  mode: "lines",
+                  line: { color: "#8ef4af" },
+                },
+                ...bandOverlayTraces,
+                ...(highAmplitudeFlagTrace ? [highAmplitudeFlagTrace] : []),
+              ]}
+              layout={{
+                ...baseLayout,
+                title: "Étape 2 — Zones reconnues par motifs bibliothèque",
+                yaxis: { title: selectedAxis === "a" ? "A" : `acc${selectedAxis.toUpperCase()}`, gridcolor: "#2a3042" },
+              }}
+              style={{ width: "100%" }}
+              config={{ displaylogo: false, responsive: true }}
+            />
+          )}
+
+          {bandAnalysisResult && (
+            <div style={{ background: "#0f1419", borderRadius: "8px", padding: "12px", display: "grid", gap: "6px", color: "#8b95a7", fontSize: "12px" }}>
+              <div>🏁 Prédiction: <strong>{bandAnalysisResult.predictedLabel}</strong> (confiance {(bandAnalysisResult.confidence * 100).toFixed(1)}%)</div>
+              <div>Motifs comparés: {bandAnalysisResult.motifCount}</div>
+              <div>Scores — pas: {bandAnalysisResult.scores.pas.toFixed(2)} | trot: {bandAnalysisResult.scores.trot.toFixed(2)} | galop: {bandAnalysisResult.scores.galop.toFixed(2)}</div>
+              <div>Occurrences matchées — pas: {bandAnalysisResult.matchedByPhase.pas} | trot: {bandAnalysisResult.matchedByPhase.trot} | galop: {bandAnalysisResult.matchedByPhase.galop}</div>
+              <div>Couverture reconnue: {(bandAnalysisResult.coverageRatio * 100).toFixed(1)}% (≈ inconnu {(100 - bandAnalysisResult.coverageRatio * 100).toFixed(1)}%)</div>
+              <div>Amplitude gate RMS: {bandAnalysisResult.amplitudeGate?.enabled ? `ON (${bandAnalysisResult.amplitudeGate.min.toFixed(2)}–${bandAnalysisResult.amplitudeGate.max.toFixed(2)})` : "OFF"}</div>
+              <div>⚠ Flags amplitude haute vs galop: {bandAnalysisResult.highAmplitudeFlags?.reduce((sum, item) => sum + (item.starts?.length || 0), 0) || 0}</div>
+            </div>
+          )}
+
+          {bandAnalysisResult?.matchedMotifs?.length > 0 && (
+            <div style={{ background: "#0f1419", borderRadius: "8px", padding: "12px", display: "grid", gap: "10px" }}>
+              <div style={{ fontSize: "12px", color: "#8b95a7" }}>Motifs qui collent à l'échantillon</div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(220px, 1fr))", gap: "10px" }}>
+                {bandAnalysisResult.matchedMotifs
+                  .filter((item) => (bandPhaseFilter === "all" ? true : item.phaseLabel === bandPhaseFilter))
+                  .slice(0, 24)
+                  .map((item) => (
+                    <div key={item.id} style={{ border: "1px solid #2a3042", borderRadius: "6px", padding: "6px" }}>
+                      <div style={{ fontSize: "11px", color: "#8b95a7", marginBottom: "4px" }}>
+                        {item.phaseLabel.toUpperCase()} • matches={item.matchCount} • d={item.distance.toFixed(3)} • m={item.windowSize}
+                      </div>
+                      <Plot
+                        data={[
+                          {
+                            x: item.motifVector.map((_, idx) => idx),
+                            y: item.motifVector,
+                            name: "Motif",
+                            type: "scatter",
+                            mode: "lines",
+                            line: { color: PHASE_COLORS[item.phaseLabel] || "#2f8cff", width: 2 },
+                          },
+                        ]}
+                        layout={{
+                          paper_bgcolor: "#0f1419",
+                          plot_bgcolor: "#0f1419",
+                          font: { color: "#e8edf8", size: 11 },
+                          margin: { l: 34, r: 10, t: 8, b: 24 },
+                          height: 120,
+                          showlegend: false,
+                          xaxis: { gridcolor: "#2a3042" },
+                          yaxis: { gridcolor: "#2a3042" },
+                        }}
+                        style={{ width: "100%" }}
+                        config={{ displaylogo: false, responsive: true, displayModeBar: false }}
+                      />
+                    </div>
+                  ))}
+              </div>
             </div>
           )}
         </>

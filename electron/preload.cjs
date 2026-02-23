@@ -22,4 +22,6 @@ contextBridge.exposeInMainWorld("electronAPI", {
   cloudRenameSample: (opts) => ipcRenderer.invoke("cloud:renameSample", opts),
   cloudSavePhaseMotifs: (opts) => ipcRenderer.invoke("cloud:savePhaseMotifs", opts),
   cloudListPhaseMotifs: (opts) => ipcRenderer.invoke("cloud:listPhaseMotifs", opts),
+  cloudDeletePhaseMotif: (opts) => ipcRenderer.invoke("cloud:deletePhaseMotif", opts),
+  cloudDeleteAllPhaseMotifs: () => ipcRenderer.invoke("cloud:deleteAllPhaseMotifs"),
 });
