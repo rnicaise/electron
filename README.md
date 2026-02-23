@@ -45,6 +45,7 @@ Application desktop Electron pour l'analyse synchronisée de données IMU (accé
 ### Prérequis
 
 - Node.js 18+ et npm
+- Python 3.10+ et pip
 
 ### Étapes
 
@@ -55,6 +56,7 @@ cd electron
 
 # Installer les dépendances
 npm install
+npm run python:setup
 
 # Lancer en mode développement
 npm run electron:dev
@@ -88,6 +90,9 @@ freejump-electron/
 ├── electron/
 │   ├── main.cjs         # Process principal Electron
 │   └── preload.cjs      # Script de préchargement (IPC)
+├── python/
+│   ├── stumpy_analyzer.py # Analyse matrix profile via STUMPY
+│   └── requirements.txt   # Dépendances Python
 ├── src/
 │   ├── App.jsx          # Composant principal
 │   ├── App.css          # Styles de l'app
@@ -114,6 +119,8 @@ npm run dev              # Dev web uniquement (Vite)
 npm run electron:dev     # Dev complet Electron + Vite
 npm run build            # Build de production
 npm run electron:preview # Prévisualisation du build
+npm run python:setup     # Crée .venv + installe stumpy/numpy
+npm run python:install   # Installe les dépendances Python (stumpy, numpy)
 npm run lint             # Vérification ESLint
 ```
 
@@ -128,6 +135,59 @@ Les APIs exposées dans `preload.cjs` :
 - `readFile(path)` - Lit un fichier texte
 - `readJsonFile(path)` - Lit un fichier JSON
 - `writeJsonFile(path, data)` - Écrit un fichier JSON
+- `runStumpyAnalysis(payload)` - Lance une analyse matrix profile via Python/STUMPY
+
+### Supabase : bibliothèque de motifs (pas/trot/galop)
+
+Pour activer l'enregistrement cloud des motifs, créer la table suivante dans Supabase SQL Editor :
+
+```sql
+create table if not exists phase_motifs (
+   id uuid primary key,
+   phase_label text not null,
+   motif_vector jsonb not null,
+   window_size int not null,
+   axis text not null,
+   fmin double precision,
+   fmax double precision,
+   match_threshold double precision,
+   source_rank int,
+   source_distance double precision,
+   occurrence_count int,
+   source_sample text,
+   metadata jsonb,
+   created_at timestamptz default now()
+);
+```
+
+### Analyse Python (STUMPY)
+
+Le bridge IPC appelle le script `python/stumpy_analyzer.py` et échange en JSON.
+
+Exemple d'appel côté React :
+
+```js
+const result = await window.electronAPI.runStumpyAnalysis({
+   series: values,
+   windowSize: 80,
+});
+
+if (result.ok) {
+   console.log(result.profile, result.motifIndex, result.motifDistance);
+}
+```
+
+Payload accepté :
+
+- `series` (liste de nombres) pour une self-join
+- ou `left` et `right` (listes de nombres) pour une AB-join
+- `windowSize` (entier, optionnel)
+
+Variable d'environnement optionnelle :
+
+- `FJ_PYTHON_BIN` pour forcer le binaire Python (ex: `python3.11`)
+
+Sur macOS/Homebrew (PEP 668), privilégier `npm run python:setup`.
 
 ### Optimisations de performance
 

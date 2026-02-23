@@ -2,6 +2,8 @@ const { app, BrowserWindow, dialog, ipcMain, protocol } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
+const { randomUUID } = require("node:crypto");
+const { spawn } = require("node:child_process");
 const { pathToFileURL } = require("node:url");
 const { getSupabase, BUCKET_NAME } = require("./supabase.cjs");
 
@@ -172,6 +174,90 @@ ipcMain.handle("fs:toMediaUrl", async (_event, filePath) => {
   console.log("[toMediaUrl] input:", filePath);
   console.log("[toMediaUrl] output:", url);
   return url;
+});
+
+function runStumpyAnalysis(payload = {}) {
+  return new Promise((resolve, reject) => {
+    const projectRoot = app.isPackaged
+      ? path.dirname(app.getPath("exe"))
+      : path.join(__dirname, "..");
+    const scriptPath = path.join(projectRoot, "python", "stumpy_analyzer.py");
+    const venvPython = process.platform === "win32"
+      ? path.join(projectRoot, ".venv", "Scripts", "python.exe")
+      : path.join(projectRoot, ".venv", "bin", "python3");
+    const pythonBin = process.env.FJ_PYTHON_BIN || (fs.existsSync(venvPython) ? venvPython : "python3");
+
+    const child = spawn(pythonBin, [scriptPath], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+
+    const safeResolve = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    const safeReject = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString();
+    });
+
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString();
+    });
+
+    child.on("error", (error) => {
+      safeReject(new Error(`Impossible de lancer Python (${pythonBin}): ${error.message}`));
+    });
+
+    child.stdin.on("error", (error) => {
+      if (error && error.code === "EPIPE") {
+        safeReject(new Error("Le script Python s'est fermé prématurément (EPIPE). Vérifie l'installation STUMPY."));
+        return;
+      }
+      safeReject(new Error(`Erreur d'entrée Python: ${error.message}`));
+    });
+
+    child.on("close", (code) => {
+      if (code !== 0 && !stdout.trim()) {
+        safeReject(new Error(stderr.trim() || `Le script Python a échoué (code ${code})`));
+        return;
+      }
+
+      try {
+        const parsed = JSON.parse(stdout.trim() || "{}");
+        safeResolve(parsed);
+      } catch {
+        safeReject(new Error(`Réponse Python invalide: ${stdout || stderr}`));
+      }
+    });
+
+    try {
+      child.stdin.end(JSON.stringify(payload));
+    } catch (error) {
+      safeReject(new Error(`Impossible d'envoyer le payload à Python: ${error.message}`));
+    }
+  });
+}
+
+ipcMain.handle("python:stumpy", async (_event, payload) => {
+  try {
+    return await runStumpyAnalysis(payload);
+  } catch (error) {
+    return {
+      ok: false,
+      error: error.message,
+    };
+  }
 });
 
 ipcMain.handle("fs:extractPhase", async (_event, { csvPath, csvPath2, videoPath, phase, csvDataSaddle, csvDataRider }) => {
@@ -713,5 +799,99 @@ ipcMain.handle("cloud:renameSample", async (_event, { sampleId, name }) => {
   } catch (error) {
     console.error("[cloud:renameSample] error:", error);
     return { success: false, error: error.message };
+  }
+});
+
+// Sauvegarder une bibliothèque de motifs (pas/trot/galop)
+ipcMain.handle("cloud:savePhaseMotifs", async (_event, {
+  phaseLabel,
+  motifs,
+  params,
+  sourceSample,
+}) => {
+  try {
+    const normalizedPhase = String(phaseLabel || "").trim().toLowerCase();
+    if (!["pas", "trot", "galop"].includes(normalizedPhase)) {
+      throw new Error("phaseLabel invalide (attendu: pas, trot, galop)");
+    }
+    if (!Array.isArray(motifs) || motifs.length === 0) {
+      throw new Error("Aucun motif à sauvegarder");
+    }
+
+    const supabase = await getSupabase();
+    const nowIso = new Date().toISOString();
+
+    const rows = motifs
+      .map((motif) => {
+        const vector = Array.isArray(motif?.motifVector) ? motif.motifVector : null;
+        if (!vector || vector.length < 2) return null;
+        return {
+          id: randomUUID(),
+          phase_label: normalizedPhase,
+          motif_vector: vector,
+          window_size: Number(params?.windowSize || motif?.windowSize || vector.length),
+          axis: params?.axis || motif?.axis || "x",
+          fmin: Number(params?.fmin ?? motif?.fmin ?? 0),
+          fmax: Number(params?.fmax ?? motif?.fmax ?? 0),
+          match_threshold: Number(motif?.threshold ?? 2),
+          source_rank: Number(motif?.rank ?? 0),
+          source_distance: Number(motif?.distance ?? 0),
+          occurrence_count: Number(motif?.occurrenceCount ?? 0),
+          source_sample: sourceSample || null,
+          metadata: motif?.metadata || {},
+          created_at: nowIso,
+        };
+      })
+      .filter(Boolean);
+
+    if (!rows.length) {
+      throw new Error("Motifs invalides (motifVector manquant)");
+    }
+
+    const { data, error } = await supabase
+      .from("phase_motifs")
+      .insert(rows)
+      .select("id");
+
+    if (error) {
+      throw new Error(
+        `${error.message} (assure-toi que la table 'phase_motifs' existe avec colonnes compatibles)`
+      );
+    }
+
+    return { success: true, count: rows.length, ids: (data || []).map((d) => d.id) };
+  } catch (error) {
+    console.error("[cloud:savePhaseMotifs] error:", error);
+    return { success: false, error: error.message };
+  }
+});
+
+// Lister la bibliothèque de motifs
+ipcMain.handle("cloud:listPhaseMotifs", async (_event, { phaseLabel, axis } = {}) => {
+  try {
+    const supabase = await getSupabase();
+    let query = supabase
+      .from("phase_motifs")
+      .select("*")
+      .order("occurrence_count", { ascending: false })
+      .order("created_at", { ascending: false })
+      .limit(500);
+
+    const normalizedPhase = String(phaseLabel || "").trim().toLowerCase();
+    if (normalizedPhase) query = query.eq("phase_label", normalizedPhase);
+
+    const normalizedAxis = String(axis || "").trim().toLowerCase();
+    if (normalizedAxis) query = query.eq("axis", normalizedAxis);
+
+    const { data, error } = await query;
+    if (error) {
+      throw new Error(
+        `${error.message} (assure-toi que la table 'phase_motifs' existe)`
+      );
+    }
+    return { success: true, motifs: data || [] };
+  } catch (error) {
+    console.error("[cloud:listPhaseMotifs] error:", error);
+    return { success: false, error: error.message, motifs: [] };
   }
 });

@@ -12,6 +12,8 @@ const STEPS = [
   "7. Étape à définir",
 ];
 
+const MOTIF_COLORS = ["#ff4d6d", "#ffd166", "#06d6a0"];
+
 const normalizeFieldKey = (value) =>
   String(value || "")
     .trim()
@@ -251,6 +253,58 @@ const applyBandpassFilter = (signal, sampleRate, freqMin, freqMax) => {
 
 const toDate = (seconds) => new Date(seconds * 1000);
 
+const zNormalize = (values) => {
+  if (!values?.length) return [];
+  const mean = values.reduce((acc, value) => acc + value, 0) / values.length;
+  const variance = values.reduce((acc, value) => acc + (value - mean) ** 2, 0) / values.length;
+  const std = Math.sqrt(Math.max(variance, 0));
+  if (!Number.isFinite(std) || std < 1e-9) return values.map(() => 0);
+  return values.map((value) => (value - mean) / std);
+};
+
+const euclideanDistance = (left, right) => {
+  if (left.length !== right.length || left.length === 0) return Number.POSITIVE_INFINITY;
+  let sumSq = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    const delta = left[index] - right[index];
+    sumSq += delta * delta;
+  }
+  return Math.sqrt(sumSq);
+};
+
+const bestSlidingDistance = (signal, template) => {
+  const windowSize = template.length;
+  if (!signal?.length || windowSize < 2 || signal.length < windowSize) return Number.POSITIVE_INFINITY;
+  const templateNorm = zNormalize(template);
+  let best = Number.POSITIVE_INFINITY;
+  for (let start = 0; start <= signal.length - windowSize; start += 1) {
+    const currentNorm = zNormalize(signal.slice(start, start + windowSize));
+    const distance = euclideanDistance(templateNorm, currentNorm);
+    if (distance < best) best = distance;
+  }
+  return best;
+};
+
+const countSlidingMatches = (signal, template, threshold) => {
+  const windowSize = template.length;
+  if (!signal?.length || windowSize < 2 || signal.length < windowSize) return 0;
+  const templateNorm = zNormalize(template);
+  const step = Math.max(1, Math.floor(windowSize / 2));
+  let count = 0;
+  let start = 0;
+  while (start <= signal.length - windowSize) {
+    const currentNorm = zNormalize(signal.slice(start, start + windowSize));
+    const distance = euclideanDistance(templateNorm, currentNorm);
+    if (distance <= threshold) {
+      count += 1;
+      start += step;
+    } else {
+      start += 1;
+    }
+  }
+  return count;
+};
+
 export default function AnalyseAdhoc() {
   const [samples, setSamples] = useState([]);
   const [selectedUid, setSelectedUid] = useState("");
@@ -269,6 +323,15 @@ export default function AnalyseAdhoc() {
   const [freqMin, setFreqMin] = useState(0.5);
   const [freqMax, setFreqMax] = useState(12);
   const [selectedAxis, setSelectedAxis] = useState("x");
+  const [stumpyWindowSize, setStumpyWindowSize] = useState(80);
+  const [stumpyLoading, setStumpyLoading] = useState(false);
+  const [stumpyResult, setStumpyResult] = useState(null);
+  const [stumpyInput, setStumpyInput] = useState(null);
+  const [stumpyError, setStumpyError] = useState("");
+  const [phaseLabelForLibrary, setPhaseLabelForLibrary] = useState("trot");
+  const [libraryBusy, setLibraryBusy] = useState(false);
+  const [libraryInfo, setLibraryInfo] = useState("");
+  const [libraryTestResult, setLibraryTestResult] = useState(null);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -462,6 +525,259 @@ export default function AnalyseAdhoc() {
     [riderData, csvOffsetSec],
   );
 
+  const runStumpy = async () => {
+    setStumpyError("");
+    setStumpyResult(null);
+    setLibraryInfo("");
+    setLibraryTestResult(null);
+
+    if (!window.electronAPI?.runStumpyAnalysis) {
+      setStumpyError("API STUMPY indisponible. Vérifie preload/main et redémarre Electron.");
+      return;
+    }
+
+    if (!filtered?.saddleAcc?.length || !filtered?.riderAcc?.length) {
+      setStumpyError("Charge les 2 CSV avant de lancer STUMPY.");
+      return;
+    }
+
+    const leftInput = filtered.saddleAcc.map((v) => (Number.isFinite(v) ? v : 0));
+    const rightInput = filtered.riderAcc.map((v) => (Number.isFinite(v) ? v : 0));
+    if (leftInput.length < 3 || rightInput.length < 3) {
+      setStumpyError("Signaux trop courts pour STUMPY.");
+      return;
+    }
+
+    setStumpyLoading(true);
+    try {
+      const result = await window.electronAPI.runStumpyAnalysis({
+        left: leftInput,
+        right: rightInput,
+        windowSize: Number(stumpyWindowSize) || 80,
+        topK: 3,
+      });
+
+      if (!result?.ok) throw new Error(result?.error || "Erreur STUMPY");
+      setStumpyResult(result);
+      setStumpyInput({ left: leftInput, right: rightInput });
+    } catch (e) {
+      setStumpyError(e.message || "Impossible de lancer STUMPY");
+    } finally {
+      setStumpyLoading(false);
+    }
+  };
+
+  const saveTopMotifsToLibrary = async () => {
+    setLibraryInfo("");
+    if (!window.electronAPI?.cloudSavePhaseMotifs) {
+      setLibraryInfo("API cloudSavePhaseMotifs indisponible");
+      return;
+    }
+    if (!stumpyResult?.topMotifs?.length || !stumpyInput?.left?.length) {
+      setLibraryInfo("Lance STUMPY avant d'enregistrer des motifs");
+      return;
+    }
+
+    const leftSignal = stumpyInput.left;
+    const windowSize = Number(stumpyResult.windowSize) || 0;
+    const motifs = stumpyResult.topMotifs
+      .slice(0, 3)
+      .map((motif) => {
+        const leftStart = Number(motif.leftIndex);
+        if (!Number.isFinite(leftStart)) return null;
+        const motifVector = leftSignal.slice(leftStart, leftStart + windowSize);
+        if (motifVector.length !== windowSize) return null;
+
+        return {
+          rank: motif.rank,
+          distance: Number(motif.distance || 0),
+          threshold: Number(motif.threshold ?? Math.max((Number(motif.distance) || 0) * 1.5, 2)),
+          occurrenceCount: Number(motif.leftOccurrenceCount ?? motif.occurrenceCount ?? 0),
+          motifVector,
+          metadata: {
+            leftIndex: leftStart,
+            rightIndex: Number(motif.rightIndex),
+          },
+        };
+      })
+      .filter(Boolean);
+
+    if (!motifs.length) {
+      setLibraryInfo("Impossible de construire les motifs à sauvegarder");
+      return;
+    }
+
+    setLibraryBusy(true);
+    try {
+      const response = await window.electronAPI.cloudSavePhaseMotifs({
+        phaseLabel: phaseLabelForLibrary,
+        motifs,
+        params: {
+          axis: selectedAxis,
+          fmin: Number(freqMin),
+          fmax: Number(freqMax),
+          windowSize,
+        },
+        sourceSample: saddlePath ? saddlePath.split("/").pop() : null,
+      });
+      if (!response?.success) throw new Error(response?.error || "Sauvegarde cloud impossible");
+      setLibraryInfo(`✅ ${response.count || motifs.length} motifs enregistrés pour '${phaseLabelForLibrary}'`);
+    } catch (e) {
+      setLibraryInfo(`❌ ${e.message || "Erreur sauvegarde motifs"}`);
+    } finally {
+      setLibraryBusy(false);
+    }
+  };
+
+  const testCurrentPhaseAgainstLibrary = async () => {
+    setLibraryInfo("");
+    if (!window.electronAPI?.cloudListPhaseMotifs) {
+      setLibraryInfo("API cloudListPhaseMotifs indisponible");
+      return;
+    }
+    const signal = filtered?.saddleAcc?.map((v) => (Number.isFinite(v) ? v : 0)) || [];
+    if (signal.length < 10) {
+      setLibraryInfo("Signal selle trop court pour tester la bibliothèque");
+      return;
+    }
+
+    setLibraryBusy(true);
+    try {
+      const response = await window.electronAPI.cloudListPhaseMotifs({ axis: selectedAxis });
+      if (!response?.success) throw new Error(response?.error || "Lecture cloud impossible");
+
+      const motifs = response.motifs || [];
+      if (!motifs.length) {
+        setLibraryInfo("Aucun motif enregistré pour cet axe");
+        setLibraryTestResult(null);
+        return;
+      }
+
+      const scores = { pas: 0, trot: 0, galop: 0 };
+      const matchedByPhase = { pas: 0, trot: 0, galop: 0 };
+
+      motifs.forEach((motif) => {
+        const label = String(motif.phase_label || "").toLowerCase();
+        if (!Object.prototype.hasOwnProperty.call(scores, label)) return;
+
+        const motifVector = Array.isArray(motif.motif_vector) ? motif.motif_vector.map(Number) : [];
+        if (motifVector.length < 2) return;
+
+        const bestDistance = bestSlidingDistance(signal, motifVector);
+        const threshold = Number(motif.match_threshold ?? 2);
+        const matches = countSlidingMatches(signal, motifVector, threshold);
+        if (matches <= 0) return;
+
+        const weight = 1 + Math.log1p(Number(motif.occurrence_count ?? 1));
+        const contribution = (matches * weight) / (1 + bestDistance);
+        scores[label] += contribution;
+        matchedByPhase[label] += matches;
+      });
+
+      const ordered = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+      const [predictedLabel, predictedScore] = ordered[0] || ["inconnu", 0];
+      const secondScore = ordered[1]?.[1] || 0;
+      const confidence = predictedScore > 0 ? predictedScore / (predictedScore + secondScore + 1e-9) : 0;
+
+      setLibraryTestResult({
+        predictedLabel,
+        confidence,
+        scores,
+        matchedByPhase,
+        motifCount: motifs.length,
+      });
+      setLibraryInfo(`Analyse terminée sur ${motifs.length} motifs de la bibliothèque`);
+    } catch (e) {
+      setLibraryInfo(`❌ ${e.message || "Erreur test bibliothèque"}`);
+      setLibraryTestResult(null);
+    } finally {
+      setLibraryBusy(false);
+    }
+  };
+
+  const topMotifPlots = useMemo(() => {
+    if (!stumpyResult?.topMotifs?.length || !stumpyInput?.left?.length || !stumpyInput?.right?.length) return [];
+
+    const leftValues = stumpyInput.left;
+    const rightValues = stumpyInput.right;
+    const windowSize = Number(stumpyResult.windowSize) || 0;
+    if (windowSize < 2) return [];
+
+    return stumpyResult.topMotifs
+      .slice(0, 3)
+      .map((motif) => {
+        const leftStart = Number(motif.leftIndex);
+        const rightStart = Number(motif.rightIndex);
+        if (!Number.isFinite(leftStart) || !Number.isFinite(rightStart)) return null;
+
+        const leftWindow = leftValues.slice(leftStart, leftStart + windowSize);
+        const rightWindow = rightValues.slice(rightStart, rightStart + windowSize);
+        if (leftWindow.length !== windowSize || rightWindow.length !== windowSize) return null;
+
+        return {
+          rank: motif.rank,
+          distance: motif.distance,
+          occurrenceCount: motif.occurrenceCount || 0,
+          leftStart,
+          rightStart,
+          x: Array.from({ length: windowSize }, (_, idx) => idx),
+          leftWindow,
+          rightWindow,
+        };
+      })
+      .filter(Boolean);
+  }, [stumpyResult, stumpyInput]);
+
+  const motifOverlayTraces = useMemo(() => {
+    if (!stumpyResult?.topMotifs?.length || !filtered?.saddleAcc?.length) {
+      return { saddleTraces: [], riderTraces: [] };
+    }
+
+    const windowSize = Number(stumpyResult.windowSize) || 0;
+    if (windowSize < 2) return { saddleTraces: [], riderTraces: [] };
+
+    const saddleTraces = [];
+    const riderTraces = [];
+
+    const buildSegments = (starts, times, values) => {
+      const x = [];
+      const y = [];
+      starts.forEach((startIdx) => {
+        const start = Number(startIdx);
+        if (!Number.isFinite(start)) return;
+        const timeSlice = times.slice(start, start + windowSize);
+        const valueSlice = values.slice(start, start + windowSize);
+        if (timeSlice.length !== windowSize || valueSlice.length !== windowSize) return;
+        x.push(...timeSlice.map(toDate), null);
+        y.push(...valueSlice, null);
+      });
+      return { x, y };
+    };
+
+    stumpyResult.topMotifs.slice(0, 3).forEach((motif, index) => {
+      const color = MOTIF_COLORS[index % MOTIF_COLORS.length];
+
+      const saddleStarts = Array.isArray(motif.leftOccurrences) && motif.leftOccurrences.length
+        ? motif.leftOccurrences
+        : [motif.leftIndex];
+      const saddleSegments = buildSegments(saddleStarts, saddleData.times, filtered.saddleAcc);
+
+      if (saddleSegments.x.length && saddleSegments.y.length) {
+        saddleTraces.push({
+          x: saddleSegments.x,
+          y: saddleSegments.y,
+          name: `Motif ${motif.rank} (occ selle=${motif.leftOccurrenceCount ?? motif.occurrenceCount ?? 0})`,
+          type: "scatter",
+          mode: "lines",
+          line: { color, width: 4 },
+          opacity: 0.95,
+        });
+      }
+    });
+
+    return { saddleTraces, riderTraces };
+  }, [stumpyResult, saddleData, filtered]);
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "12px", padding: "12px", overflow: "auto", height: "100%" }}>
       <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: "12px" }}>
@@ -566,6 +882,158 @@ export default function AnalyseAdhoc() {
             {syncInfo || "Recalage JSON en attente"}
           </div>
 
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "12px", display: "grid", gap: "10px" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(120px, 220px) auto", gap: "8px", alignItems: "end" }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+                Fenêtre STUMPY (m)
+                <input
+                  type="number"
+                  min="2"
+                  step="1"
+                  value={stumpyWindowSize}
+                  onChange={(e) => setStumpyWindowSize(Number(e.target.value))}
+                  style={selectStyle}
+                />
+              </label>
+              <button
+                type="button"
+                onClick={runStumpy}
+                disabled={!hasStep1Data || stumpyLoading}
+                style={{
+                  height: "38px",
+                  padding: "8px 14px",
+                  borderRadius: "6px",
+                  border: "1px solid #2a3042",
+                  background: !hasStep1Data || stumpyLoading ? "#1a1f2e" : "#2f8cff",
+                  color: "#e8edf8",
+                  cursor: !hasStep1Data || stumpyLoading ? "not-allowed" : "pointer",
+                }}
+              >
+                {stumpyLoading ? "Analyse STUMPY..." : "Lancer STUMPY (Selle ↔ Cavalier)"}
+              </button>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(120px, 180px) auto auto", gap: "8px", alignItems: "end" }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+                Phase pour bibliothèque
+                <select value={phaseLabelForLibrary} onChange={(e) => setPhaseLabelForLibrary(e.target.value)} style={selectStyle}>
+                  <option value="pas">Pas</option>
+                  <option value="trot">Trot</option>
+                  <option value="galop">Galop</option>
+                </select>
+              </label>
+              <button
+                type="button"
+                onClick={saveTopMotifsToLibrary}
+                disabled={libraryBusy || !stumpyResult}
+                style={{
+                  height: "38px",
+                  padding: "8px 14px",
+                  borderRadius: "6px",
+                  border: "1px solid #2a3042",
+                  background: libraryBusy || !stumpyResult ? "#1a1f2e" : "#2f8cff",
+                  color: "#e8edf8",
+                  cursor: libraryBusy || !stumpyResult ? "not-allowed" : "pointer",
+                }}
+              >
+                Enregistrer motifs (cloud)
+              </button>
+              <button
+                type="button"
+                onClick={testCurrentPhaseAgainstLibrary}
+                disabled={libraryBusy || !hasStep1Data}
+                style={{
+                  height: "38px",
+                  padding: "8px 14px",
+                  borderRadius: "6px",
+                  border: "1px solid #2a3042",
+                  background: libraryBusy || !hasStep1Data ? "#1a1f2e" : "#2f8cff",
+                  color: "#e8edf8",
+                  cursor: libraryBusy || !hasStep1Data ? "not-allowed" : "pointer",
+                }}
+              >
+                Tester phase vs bibliothèque
+              </button>
+            </div>
+
+            {libraryInfo && <div style={{ fontSize: "12px", color: "#8b95a7" }}>{libraryInfo}</div>}
+
+            {libraryTestResult && (
+              <div style={{ fontSize: "12px", color: "#8b95a7", display: "grid", gap: "4px" }}>
+                <div>🏁 Prédiction: <strong>{libraryTestResult.predictedLabel}</strong> (confiance {(libraryTestResult.confidence * 100).toFixed(1)}%)</div>
+                <div>Motifs comparés: {libraryTestResult.motifCount}</div>
+                <div>Scores — pas: {libraryTestResult.scores.pas.toFixed(2)} | trot: {libraryTestResult.scores.trot.toFixed(2)} | galop: {libraryTestResult.scores.galop.toFixed(2)}</div>
+                <div>Occurrences matchées — pas: {libraryTestResult.matchedByPhase.pas} | trot: {libraryTestResult.matchedByPhase.trot} | galop: {libraryTestResult.matchedByPhase.galop}</div>
+              </div>
+            )}
+
+            {!stumpyResult && !stumpyError && (
+              <div style={{ fontSize: "12px", color: "#8b95a7" }}>
+                Utilise les signaux filtrés `acc{selectedAxis.toUpperCase()}` pour une AB-join STUMPY (selle vs cavalier).
+              </div>
+            )}
+
+            {stumpyResult && (
+              <div style={{ fontSize: "12px", color: "#8b95a7", display: "grid", gap: "4px" }}>
+                <div>✅ Analyse terminée (Top motifs triés par occurrences sur la selle)</div>
+                <div>Fenêtre utilisée: {stumpyResult.windowSize}</div>
+                <div>Index motif (selle): {stumpyResult.motifIndex ?? "-"}</div>
+                <div>Distance motif: {Number.isFinite(stumpyResult.motifDistance) ? stumpyResult.motifDistance.toFixed(6) : "-"}</div>
+                <div>Longueur profile: {stumpyResult.profile?.length ?? 0}</div>
+                <div>
+                  Distance motif = dissimilarité z-normalisée entre deux sous-séries de longueur m.
+                  Plus c'est proche de 0, plus les formes se ressemblent.
+                </div>
+              </div>
+            )}
+
+            {stumpyError && <div style={{ color: "#ef476f", fontSize: "12px" }}>{stumpyError}</div>}
+
+            {topMotifPlots.length > 0 && (
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(220px, 1fr))", gap: "10px" }}>
+                {topMotifPlots.map((item) => (
+                  <div key={`motif-${item.rank}`} style={{ border: "1px solid #2a3042", borderRadius: "6px", padding: "6px" }}>
+                    <div style={{ fontSize: "11px", color: "#8b95a7", marginBottom: "4px" }}>
+                      Top {item.rank} • occ selle={item.occurrenceCount} • dist={Number.isFinite(item.distance) ? item.distance.toFixed(4) : "-"} • selle@{item.leftStart} • cavalier@{item.rightStart}
+                    </div>
+                    <Plot
+                      data={[
+                        {
+                          x: item.x,
+                          y: item.leftWindow,
+                          name: "Selle",
+                          type: "scatter",
+                          mode: "lines",
+                          line: { color: "#2f8cff", width: 2 },
+                        },
+                        {
+                          x: item.x,
+                          y: item.rightWindow,
+                          name: "Cavalier",
+                          type: "scatter",
+                          mode: "lines",
+                          line: { color: "#f9844a", width: 2 },
+                        },
+                      ]}
+                      layout={{
+                        paper_bgcolor: "#0f1419",
+                        plot_bgcolor: "#0f1419",
+                        font: { color: "#e8edf8", size: 11 },
+                        margin: { l: 34, r: 10, t: 8, b: 28 },
+                        height: 170,
+                        showlegend: false,
+                        xaxis: { title: "échantillons", gridcolor: "#2a3042" },
+                        yaxis: { gridcolor: "#2a3042" },
+                      }}
+                      style={{ width: "100%" }}
+                      config={{ displaylogo: false, responsive: true, displayModeBar: false }}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {!hasStep1Data && (
             <div style={{ background: "#0f1419", borderRadius: "8px", padding: "14px", color: "#8b95a7" }}>
               Charge un sample (spider) ou importe CSV selle + CSV cavalier pour afficher l’étape 1.
@@ -585,6 +1053,7 @@ export default function AnalyseAdhoc() {
                     line: { color: "#2f8cff" },
                   },
                   { x: saddleData.times.map(toDate), y: filtered.saddleAcc, name: "Selle acc filtré", type: "scatter", mode: "lines", line: { color: "#8ef4af" } },
+                  ...motifOverlayTraces.saddleTraces,
                 ]}
                 layout={{ ...baseLayout, title: `Étape 1A — Selle: acc${selectedAxis.toUpperCase()} brut vs filtré`, yaxis: { title: `acc${selectedAxis.toUpperCase()}`, gridcolor: "#2a3042" } }}
                 style={{ width: "100%" }}

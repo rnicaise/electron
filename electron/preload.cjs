@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("fs:writeJsonFile", filePath, data),
   toFileUrl: (filePath) => ipcRenderer.invoke("fs:toFileUrl", filePath),
   toMediaUrl: (filePath) => ipcRenderer.invoke("fs:toMediaUrl", filePath),
+  runStumpyAnalysis: (payload) => ipcRenderer.invoke("python:stumpy", payload),
   extractPhase: (options) => ipcRenderer.invoke("fs:extractPhase", options),
   listExtractedFiles: (csvPath) => ipcRenderer.invoke("fs:listExtractedFiles", csvPath),
   listSamples: () => ipcRenderer.invoke("fs:listSamples"),
@@ -19,4 +20,6 @@ contextBridge.exposeInMainWorld("electronAPI", {
   cloudDownloadSample: (opts) => ipcRenderer.invoke("cloud:downloadSample", opts),
   cloudDeleteSample: (opts) => ipcRenderer.invoke("cloud:deleteSample", opts),
   cloudRenameSample: (opts) => ipcRenderer.invoke("cloud:renameSample", opts),
+  cloudSavePhaseMotifs: (opts) => ipcRenderer.invoke("cloud:savePhaseMotifs", opts),
+  cloudListPhaseMotifs: (opts) => ipcRenderer.invoke("cloud:listPhaseMotifs", opts),
 });

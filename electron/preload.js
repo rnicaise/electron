@@ -1,8 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { createRequire } from "node:module";
 
-contextBridge.exposeInMainWorld('electronAPI', {
-  openCsv: () => ipcRenderer.invoke('dialog:openCsv'),
-  openVideo: () => ipcRenderer.invoke('dialog:openVideo'),
-  readFile: (filePath) => ipcRenderer.invoke('fs:readFile', filePath),
-  toFileUrl: (filePath) => ipcRenderer.invoke('fs:toFileUrl', filePath)
-})
+const require = createRequire(import.meta.url);
+require("./preload.cjs");

@@ -10,6 +10,8 @@
     "preview": "vite preview",
     "electron:dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && electron .\"",
     "electron:preview": "vite build && electron .",
+    "python:setup": "python3 -m venv .venv && .venv/bin/python3 -m pip install -r python/requirements.txt",
+    "python:install": "python3 -m pip install -r python/requirements.txt",
     "lint": "eslint ."
   },
   "dependencies": {
