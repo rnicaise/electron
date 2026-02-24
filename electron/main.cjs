@@ -249,9 +249,101 @@ function runStumpyAnalysis(payload = {}) {
   });
 }
 
+function runRupturesAnalysis(payload = {}) {
+  return new Promise((resolve, reject) => {
+    const projectRoot = app.isPackaged
+      ? path.dirname(app.getPath("exe"))
+      : path.join(__dirname, "..");
+    const scriptPath = path.join(projectRoot, "python", "ruptures_analyzer.py");
+    const venvPython = process.platform === "win32"
+      ? path.join(projectRoot, ".venv", "Scripts", "python.exe")
+      : path.join(projectRoot, ".venv", "bin", "python3");
+    const pythonBin = process.env.FJ_PYTHON_BIN || (fs.existsSync(venvPython) ? venvPython : "python3");
+
+    const child = spawn(pythonBin, [scriptPath], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timeoutMs = Math.max(5000, Number(payload?.timeoutMs) || 30000);
+    const timeoutHandle = setTimeout(() => {
+      if (settled) return;
+      child.kill("SIGKILL");
+      safeReject(new Error(`Analyse rupture trop longue (>${Math.round(timeoutMs / 1000)}s). Essaie un jump plus grand ou un signal plus court.`));
+    }, timeoutMs);
+
+    const safeResolve = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutHandle);
+      resolve(value);
+    };
+
+    const safeReject = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutHandle);
+      reject(error);
+    };
+
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString();
+    });
+
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString();
+    });
+
+    child.on("error", (error) => {
+      safeReject(new Error(`Impossible de lancer Python (${pythonBin}): ${error.message}`));
+    });
+
+    child.stdin.on("error", (error) => {
+      if (error && error.code === "EPIPE") {
+        safeReject(new Error("Le script Python ruptures s'est fermé prématurément (EPIPE). Vérifie l'installation de ruptures."));
+        return;
+      }
+      safeReject(new Error(`Erreur d'entrée Python: ${error.message}`));
+    });
+
+    child.on("close", (code) => {
+      if (code !== 0 && !stdout.trim()) {
+        safeReject(new Error(stderr.trim() || `Le script Python a échoué (code ${code})`));
+        return;
+      }
+
+      try {
+        const parsed = JSON.parse(stdout.trim() || "{}");
+        safeResolve(parsed);
+      } catch {
+        safeReject(new Error(`Réponse Python invalide: ${stdout || stderr}`));
+      }
+    });
+
+    try {
+      child.stdin.end(JSON.stringify(payload));
+    } catch (error) {
+      safeReject(new Error(`Impossible d'envoyer le payload à Python: ${error.message}`));
+    }
+  });
+}
+
 ipcMain.handle("python:stumpy", async (_event, payload) => {
   try {
     return await runStumpyAnalysis(payload);
+  } catch (error) {
+    return {
+      ok: false,
+      error: error.message,
+    };
+  }
+});
+
+ipcMain.handle("python:ruptures", async (_event, payload) => {
+  try {
+    return await runRupturesAnalysis(payload);
   } catch (error) {
     return {
       ok: false,

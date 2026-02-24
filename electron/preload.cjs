@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   toFileUrl: (filePath) => ipcRenderer.invoke("fs:toFileUrl", filePath),
   toMediaUrl: (filePath) => ipcRenderer.invoke("fs:toMediaUrl", filePath),
   runStumpyAnalysis: (payload) => ipcRenderer.invoke("python:stumpy", payload),
+  runRupturesAnalysis: (payload) => ipcRenderer.invoke("python:ruptures", payload),
   extractPhase: (options) => ipcRenderer.invoke("fs:extractPhase", options),
   listExtractedFiles: (csvPath) => ipcRenderer.invoke("fs:listExtractedFiles", csvPath),
   listSamples: () => ipcRenderer.invoke("fs:listSamples"),

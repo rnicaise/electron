@@ -34,6 +34,53 @@ declare global {
         }>
         error?: string
       }>
+      runRupturesAnalysis: (payload: {
+        signal: number[]
+        algo?: "pelt" | "binseg"
+        model?: "rbf" | "l2" | "l1"
+        penalty?: number
+        numBreaks?: number
+        minSize?: number
+        jump?: number
+        smoothWindow?: number
+        minGap?: number
+        usePenaltyForBinseg?: boolean
+        assistLowEnergy?: boolean
+        lowEnergyRatio?: number
+        lowEnergyWindow?: number
+        lowEnergyMinRun?: number
+        timeoutMs?: number
+      }) => Promise<{
+        ok: boolean
+        algo?: "pelt" | "binseg"
+        model?: "rbf" | "l2" | "l1"
+        penalty?: number
+        binsegMode?: "pen" | "n_bkps" | null
+        maxBreaks?: number
+        numBreaks?: number
+        smoothWindow?: number
+        minGap?: number
+        rawBreakpointsCount?: number
+        assistLowEnergy?: boolean
+        assistBreakpointsCount?: number
+        lowEnergyRatio?: number
+        lowEnergyWindow?: number
+        lowEnergyMinRun?: number
+        minSize?: number
+        jump?: number
+        signalLength?: number
+        breakpoints?: number[]
+        breakpointsWithoutEnd?: number[]
+        segments?: Array<{
+          start: number
+          end: number
+          length: number
+          mean: number
+          rms: number
+          peakToPeak: number
+        }>
+        error?: string
+      }>
       cloudSavePhaseMotifs: (opts: {
         phaseLabel: "pas" | "trot" | "galop"
         motifs: Array<{

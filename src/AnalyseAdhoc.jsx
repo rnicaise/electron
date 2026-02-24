@@ -5,7 +5,7 @@ import Papa from "papaparse";
 const STEPS = [
   "1. Analyse et extraction de motifs",
   "2. Analyse de bande",
-  "3. Étape à définir",
+  "3. Évaluation rupture",
   "4. Étape à définir",
   "5. Étape à définir",
   "6. Étape à définir",
@@ -18,6 +18,7 @@ const NATIVE_FMIN_HZ = 0.01;
 const NATIVE_FMAX_HZ = 100;
 const DEFAULT_RMS_RATIO_MIN = 0.6;
 const DEFAULT_RMS_RATIO_MAX = 1.8;
+const RUPTURE_MAX_POINTS = 8000;
 
 const normalizeFieldKey = (value) =>
   String(value || "")
@@ -311,6 +312,54 @@ const computePeakToPeak = (values) => {
   return maxValue - minValue;
 };
 
+const computeMinMax = (values) => {
+  if (!values?.length) return { min: 0, max: 0 };
+  let minValue = Number.POSITIVE_INFINITY;
+  let maxValue = Number.NEGATIVE_INFINITY;
+  values.forEach((value) => {
+    if (value < minValue) minValue = value;
+    if (value > maxValue) maxValue = value;
+  });
+  if (!Number.isFinite(minValue) || !Number.isFinite(maxValue)) return { min: 0, max: 0 };
+  return { min: minValue, max: maxValue };
+};
+
+const movingAverage = (values, windowSize) => {
+  if (!values?.length) return [];
+  const safeWindow = Math.max(1, Math.floor(windowSize));
+  if (safeWindow <= 1) return [...values];
+  const half = Math.floor(safeWindow / 2);
+  return values.map((_, index) => {
+    const start = Math.max(0, index - half);
+    const end = Math.min(values.length, index + half + 1);
+    let sum = 0;
+    for (let idx = start; idx < end; idx += 1) {
+      sum += values[idx];
+    }
+    return sum / Math.max(1, end - start);
+  });
+};
+
+const buildEnergyEnvelope = (signal, mode, windowSize) => {
+  if (!signal?.length) return [];
+  const safeSignal = signal.map((value) => (Number.isFinite(value) ? value : 0));
+  const safeWindow = Math.max(1, Math.floor(windowSize));
+
+  if (mode === "x2") {
+    const power = safeSignal.map((value) => value * value);
+    return movingAverage(power, safeWindow);
+  }
+
+  if (mode === "abs") {
+    const absolute = safeSignal.map((value) => Math.abs(value));
+    return movingAverage(absolute, safeWindow);
+  }
+
+  const power = safeSignal.map((value) => value * value);
+  const smoothPower = movingAverage(power, safeWindow);
+  return smoothPower.map((value) => Math.sqrt(Math.max(value, 0)));
+};
+
 const findSlidingMatchStarts = (
   signal,
   template,
@@ -403,6 +452,109 @@ const findHighAmplitudeStarts = (
   return starts;
 };
 
+const classifySignalAgainstMotifLibrary = (
+  signal,
+  motifs,
+  {
+    amplitudeGateEnabled = true,
+    rmsRatioMin = DEFAULT_RMS_RATIO_MIN,
+    rmsRatioMax = DEFAULT_RMS_RATIO_MAX,
+  } = {},
+) => {
+  const safeSignal = signal?.map((value) => (Number.isFinite(value) ? value : 0)) || [];
+  if (safeSignal.length < 10) {
+    return {
+      predictedLabel: "inconnu",
+      confidence: 0,
+      scores: { pas: 0, trot: 0, galop: 0 },
+      matchedByPhase: { pas: 0, trot: 0, galop: 0 },
+      matchedMotifs: [],
+      coverageRatio: 0,
+      highAmplitudeFlags: [],
+    };
+  }
+
+  const scores = { pas: 0, trot: 0, galop: 0 };
+  const matchedByPhase = { pas: 0, trot: 0, galop: 0 };
+  const motifMatches = [];
+  const highAmplitudeFlags = [];
+  const covered = new Array(safeSignal.length).fill(false);
+
+  motifs.forEach((motif) => {
+    const label = String(motif.phase_label || "").toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(scores, label)) return;
+
+    const motifVector = Array.isArray(motif.motif_vector) ? motif.motif_vector.map(Number) : [];
+    if (motifVector.length < 2 || safeSignal.length < motifVector.length) return;
+
+    const bestDistance = bestSlidingDistance(safeSignal, motifVector);
+    const threshold = Number(motif.match_threshold ?? 2);
+    const starts = findSlidingMatchStarts(safeSignal, motifVector, threshold, {
+      enableAmplitudeGate: amplitudeGateEnabled,
+      minRmsRatio: rmsRatioMin,
+      maxRmsRatio: rmsRatioMax,
+    });
+    const matches = starts.length;
+    if (matches <= 0) return;
+
+    const weight = 1 + Math.log1p(Number(motif.occurrence_count ?? 1));
+    const contribution = (matches * weight) / (1 + bestDistance);
+    scores[label] += contribution;
+    matchedByPhase[label] += matches;
+
+    starts.forEach((start) => {
+      for (let idx = start; idx < Math.min(safeSignal.length, start + motifVector.length); idx += 1) {
+        covered[idx] = true;
+      }
+    });
+
+    motifMatches.push({
+      id: motif.id,
+      phaseLabel: label,
+      axis: motif.axis,
+      distance: bestDistance,
+      threshold,
+      matchCount: matches,
+      starts,
+      windowSize: motifVector.length,
+      motifVector,
+      occurrenceCount: Number(motif.occurrence_count ?? 0),
+    });
+
+    if (label === "galop" && amplitudeGateEnabled) {
+      const highStarts = findHighAmplitudeStarts(safeSignal, motifVector, threshold, {
+        minRmsRatio: rmsRatioMin,
+        maxRmsRatio: rmsRatioMax,
+      });
+      if (highStarts.length) {
+        highAmplitudeFlags.push({
+          motifId: motif.id,
+          starts: highStarts,
+          windowSize: motifVector.length,
+        });
+      }
+    }
+  });
+
+  motifMatches.sort((a, b) => b.matchCount - a.matchCount || a.distance - b.distance);
+  const ordered = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+  const [predictedLabel, predictedScore] = ordered[0] || ["inconnu", 0];
+  const secondScore = ordered[1]?.[1] || 0;
+  const confidence = predictedScore > 0 ? predictedScore / (predictedScore + secondScore + 1e-9) : 0;
+  const coveredCount = covered.filter(Boolean).length;
+  const coverageRatio = safeSignal.length > 0 ? coveredCount / safeSignal.length : 0;
+
+  return {
+    predictedLabel,
+    confidence,
+    scores,
+    matchedByPhase,
+    matchedMotifs: motifMatches,
+    coverageRatio,
+    highAmplitudeFlags,
+  };
+};
+
 export default function AnalyseAdhoc() {
   const [samples, setSamples] = useState([]);
   const [selectedUid, setSelectedUid] = useState("");
@@ -434,6 +586,22 @@ export default function AnalyseAdhoc() {
   const [amplitudeGateEnabled, setAmplitudeGateEnabled] = useState(true);
   const [rmsRatioMin, setRmsRatioMin] = useState(DEFAULT_RMS_RATIO_MIN);
   const [rmsRatioMax, setRmsRatioMax] = useState(DEFAULT_RMS_RATIO_MAX);
+  const [ruptureLoading, setRuptureLoading] = useState(false);
+  const [ruptureError, setRuptureError] = useState("");
+  const [ruptureResult, setRuptureResult] = useState(null);
+  const [ruptureAlgo, setRuptureAlgo] = useState("pelt");
+  const [ruptureModel, setRuptureModel] = useState("l2");
+  const [rupturePenalty, setRupturePenalty] = useState(8);
+  const [ruptureNumBreaks, setRuptureNumBreaks] = useState(4);
+  const [ruptureMinSize, setRuptureMinSize] = useState(20);
+  const [ruptureJump, setRuptureJump] = useState(1);
+  const [ruptureFastMode, setRuptureFastMode] = useState(false);
+  const [ruptureEnvelopeMode, setRuptureEnvelopeMode] = useState("rms");
+  const [ruptureSmoothWindow, setRuptureSmoothWindow] = useState(21);
+  const [ruptureMinGapSec, setRuptureMinGapSec] = useState(0.35);
+  const [rupturePhaseBusy, setRupturePhaseBusy] = useState(false);
+  const [rupturePhaseInfo, setRupturePhaseInfo] = useState("");
+  const [rupturePhaseResult, setRupturePhaseResult] = useState(null);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -762,86 +930,21 @@ export default function AnalyseAdhoc() {
         return;
       }
 
-      const scores = { pas: 0, trot: 0, galop: 0 };
-      const matchedByPhase = { pas: 0, trot: 0, galop: 0 };
-      const motifMatches = [];
-      const highAmplitudeFlags = [];
-      const covered = new Array(signal.length).fill(false);
-
-      motifs.forEach((motif) => {
-        const label = String(motif.phase_label || "").toLowerCase();
-        if (!Object.prototype.hasOwnProperty.call(scores, label)) return;
-
-        const motifVector = Array.isArray(motif.motif_vector) ? motif.motif_vector.map(Number) : [];
-        if (motifVector.length < 2) return;
-
-        const bestDistance = bestSlidingDistance(signal, motifVector);
-        const threshold = Number(motif.match_threshold ?? 2);
-        const starts = findSlidingMatchStarts(signal, motifVector, threshold, {
-          enableAmplitudeGate: amplitudeGateEnabled,
-          minRmsRatio: rmsRatioMin,
-          maxRmsRatio: rmsRatioMax,
-        });
-        const matches = starts.length;
-        if (matches <= 0) return;
-
-        const weight = 1 + Math.log1p(Number(motif.occurrence_count ?? 1));
-        const contribution = (matches * weight) / (1 + bestDistance);
-        scores[label] += contribution;
-        matchedByPhase[label] += matches;
-
-        starts.forEach((start) => {
-          for (let idx = start; idx < Math.min(signal.length, start + motifVector.length); idx += 1) {
-            covered[idx] = true;
-          }
-        });
-
-        motifMatches.push({
-          id: motif.id,
-          phaseLabel: label,
-          axis: motif.axis,
-          distance: bestDistance,
-          threshold,
-          matchCount: matches,
-          starts,
-          windowSize: motifVector.length,
-          motifVector,
-          occurrenceCount: Number(motif.occurrence_count ?? 0),
-        });
-
-        if (label === "galop" && amplitudeGateEnabled) {
-          const highStarts = findHighAmplitudeStarts(signal, motifVector, threshold, {
-            minRmsRatio: rmsRatioMin,
-            maxRmsRatio: rmsRatioMax,
-          });
-          if (highStarts.length) {
-            highAmplitudeFlags.push({
-              motifId: motif.id,
-              starts: highStarts,
-              windowSize: motifVector.length,
-            });
-          }
-        }
+      const classification = classifySignalAgainstMotifLibrary(signal, motifs, {
+        amplitudeGateEnabled,
+        rmsRatioMin,
+        rmsRatioMax,
       });
 
-      motifMatches.sort((a, b) => b.matchCount - a.matchCount || a.distance - b.distance);
-
-      const ordered = Object.entries(scores).sort((a, b) => b[1] - a[1]);
-      const [predictedLabel, predictedScore] = ordered[0] || ["inconnu", 0];
-      const secondScore = ordered[1]?.[1] || 0;
-      const confidence = predictedScore > 0 ? predictedScore / (predictedScore + secondScore + 1e-9) : 0;
-      const coveredCount = covered.filter(Boolean).length;
-      const coverageRatio = signal.length > 0 ? coveredCount / signal.length : 0;
-
       setBandAnalysisResult({
-        predictedLabel,
-        confidence,
-        scores,
-        matchedByPhase,
+        predictedLabel: classification.predictedLabel,
+        confidence: classification.confidence,
+        scores: classification.scores,
+        matchedByPhase: classification.matchedByPhase,
         motifCount: motifs.length,
-        matchedMotifs: motifMatches,
-        coverageRatio,
-        highAmplitudeFlags,
+        matchedMotifs: classification.matchedMotifs,
+        coverageRatio: classification.coverageRatio,
+        highAmplitudeFlags: classification.highAmplitudeFlags,
         amplitudeGate: {
           enabled: amplitudeGateEnabled,
           min: rmsRatioMin,
@@ -854,6 +957,98 @@ export default function AnalyseAdhoc() {
       setBandAnalysisResult(null);
     } finally {
       setLibraryBusy(false);
+    }
+  };
+
+  const analyzeRuptureSubPhases = async () => {
+    setRupturePhaseInfo("");
+    setRupturePhaseResult(null);
+
+    if (!window.electronAPI?.cloudListPhaseMotifs) {
+      setRupturePhaseInfo("API cloudListPhaseMotifs indisponible");
+      return;
+    }
+    if (!ruptureResult?.breakpoints?.length) {
+      setRupturePhaseInfo("Lance d'abord l'évaluation rupture pour obtenir les sous-phases.");
+      return;
+    }
+
+    setRupturePhaseBusy(true);
+    try {
+      const response = await window.electronAPI.cloudListPhaseMotifs({ axis: "a" });
+      if (!response?.success) throw new Error(response?.error || "Lecture cloud impossible");
+
+      const motifs = response.motifs || [];
+      if (!motifs.length) {
+        setRupturePhaseInfo("Aucun motif enregistré pour cet axe");
+        return;
+      }
+
+      const signal = ruptureClassificationSignal.map((value) => (Number.isFinite(value) ? value : 0));
+      if (!signal.length) {
+        setRupturePhaseInfo("Signal A (magnitude) indisponible pour la classification des sous-phases.");
+        return;
+      }
+      const cleanBreakpoints = [...(ruptureResult.breakpoints || [])]
+        .map((value) => Number(value))
+        .filter((value) => Number.isFinite(value) && value > 0 && value <= signal.length)
+        .sort((a, b) => a - b);
+      const uniqueBreakpoints = [...new Set(cleanBreakpoints)];
+      if (!uniqueBreakpoints.length || uniqueBreakpoints[uniqueBreakpoints.length - 1] !== signal.length) {
+        uniqueBreakpoints.push(signal.length);
+      }
+
+      const segments = [];
+      let previous = 0;
+      uniqueBreakpoints.forEach((bp, segmentIndex) => {
+        const end = Math.max(previous + 1, Math.floor(bp));
+        const start = previous;
+        const segmentSignal = signal.slice(start, end);
+        const classification = classifySignalAgainstMotifLibrary(segmentSignal, motifs, {
+          amplitudeGateEnabled,
+          rmsRatioMin,
+          rmsRatioMax,
+        });
+
+        const startTimeSec = saddleData?.times?.[Math.min(start, Math.max(0, (saddleData?.times?.length || 1) - 1))] ?? 0;
+        const endTimeSec = saddleData?.times?.[Math.min(end - 1, Math.max(0, (saddleData?.times?.length || 1) - 1))] ?? startTimeSec;
+
+        segments.push({
+          id: segmentIndex + 1,
+          start,
+          end,
+          length: Math.max(0, end - start),
+          startTimeSec,
+          endTimeSec,
+          predictedLabel: classification.predictedLabel,
+          confidence: classification.confidence,
+          scores: classification.scores,
+          coverageRatio: classification.coverageRatio,
+          matchedCount: classification.matchedMotifs.length,
+        });
+
+        previous = end;
+      });
+
+      const counts = { pas: 0, trot: 0, galop: 0, inconnu: 0 };
+      segments.forEach((segment) => {
+        const key = Object.prototype.hasOwnProperty.call(counts, segment.predictedLabel)
+          ? segment.predictedLabel
+          : "inconnu";
+        counts[key] += 1;
+      });
+
+      setRupturePhaseResult({
+        motifCount: motifs.length,
+        segments,
+        counts,
+      });
+      setRupturePhaseInfo(`Classification terminée sur ${segments.length} sous-phases (base: A magnitude, comme l'analyse de bande)`);
+    } catch (error) {
+      setRupturePhaseInfo(`❌ ${error.message || "Erreur classification sous-phases"}`);
+      setRupturePhaseResult(null);
+    } finally {
+      setRupturePhaseBusy(false);
     }
   };
 
@@ -929,6 +1124,202 @@ export default function AnalyseAdhoc() {
       opacity: 0.9,
     };
   }, [bandAnalysisResult, saddleData, filtered]);
+
+  const ruptureInputSignal = useMemo(() => {
+    const base = filtered?.saddleAcc || [];
+    if (!base.length) return [];
+    const windowSize = Math.max(1, Number(ruptureSmoothWindow) || 1);
+    return buildEnergyEnvelope(base, ruptureEnvelopeMode, windowSize);
+  }, [filtered, ruptureEnvelopeMode, ruptureSmoothWindow]);
+
+  const ruptureClassificationSignal = useMemo(() => {
+    if (!saddleData?.magnitude?.length) return [];
+    const sampleRate = saddleData.sampleRate || 100;
+    const safeFmin = Math.max(NATIVE_FMIN_HZ, Number.isFinite(freqMin) ? freqMin : NATIVE_FMIN_HZ);
+    const safeFmax = Math.max(safeFmin + 0.01, Math.min(NATIVE_FMAX_HZ, Number.isFinite(freqMax) ? freqMax : NATIVE_FMAX_HZ));
+    const base = saddleData.magnitude.map((value) => (Number.isFinite(value) ? value : 0));
+    return filterEnabled ? applyBandpassFilter(base, sampleRate, safeFmin, safeFmax) : base;
+  }, [saddleData, filterEnabled, freqMin, freqMax]);
+
+  const runRuptureAnalysis = async () => {
+    setRuptureError("");
+    setRuptureResult(null);
+    if (!window.electronAPI?.runRupturesAnalysis) {
+      setRuptureError("API runRupturesAnalysis indisponible");
+      return;
+    }
+
+    const sourceSignal = ruptureInputSignal.map((v) => (Number.isFinite(v) ? v : 0));
+    if (sourceSignal.length < 20) {
+      setRuptureError("Signal selle trop court pour l'évaluation de rupture");
+      return;
+    }
+
+    const stride = ruptureFastMode && sourceSignal.length > RUPTURE_MAX_POINTS
+      ? Math.ceil(sourceSignal.length / RUPTURE_MAX_POINTS)
+      : 1;
+    const signal = stride > 1
+      ? sourceSignal.filter((_, index) => index % stride === 0)
+      : sourceSignal;
+
+    const requestedMinSize = Math.max(2, Number(ruptureMinSize) || 20);
+    const requestedJump = Math.max(1, Number(ruptureJump) || 1);
+    const effectiveMinSize = Math.max(2, Math.round(requestedMinSize / stride));
+    let effectiveJump = Math.max(1, Math.round(requestedJump / stride));
+    if (ruptureModel === "rbf") {
+      effectiveJump = Math.max(5, effectiveJump);
+    }
+    const sampleRate = saddleData?.sampleRate || 100;
+    const effectiveSampleRate = sampleRate / stride;
+    const requestedSmoothWindow = Math.max(1, Number(ruptureSmoothWindow) || 1);
+    const effectiveSmoothWindow = Math.max(1, Math.round(requestedSmoothWindow / stride));
+    const requestedMinGapSecSafe = Math.max(0, Number(ruptureMinGapSec) || 0);
+    const effectiveMinGap = Math.max(1, Math.round(requestedMinGapSecSafe * effectiveSampleRate));
+
+    setRuptureLoading(true);
+    try {
+      const result = await window.electronAPI.runRupturesAnalysis({
+        signal,
+        algo: ruptureAlgo,
+        model: ruptureModel,
+        penalty: Number(rupturePenalty),
+        usePenaltyForBinseg: true,
+        numBreaks: Number(ruptureNumBreaks),
+        minSize: effectiveMinSize,
+        jump: effectiveJump,
+        smoothWindow: 1,
+        minGap: effectiveMinGap,
+        assistLowEnergy: true,
+        lowEnergyRatio: 0.35,
+        lowEnergyWindow: Math.max(5, effectiveSmoothWindow),
+        lowEnergyMinRun: Math.max(2, Math.round(effectiveMinGap / 3)),
+        timeoutMs: ruptureModel === "rbf" ? 20000 : 30000,
+      });
+
+      if (!result?.ok) {
+        throw new Error(result?.error || "Erreur ruptures");
+      }
+
+      const remapIndex = (value) => {
+        const idx = Number(value);
+        if (!Number.isFinite(idx)) return null;
+        const mapped = Math.min(sourceSignal.length, Math.max(1, Math.round(idx * stride)));
+        return mapped;
+      };
+
+      const mappedBreakpoints = (result.breakpoints || [])
+        .map(remapIndex)
+        .filter((value) => Number.isFinite(value));
+      const mappedBreakpointsWithoutEnd = (result.breakpointsWithoutEnd || [])
+        .map(remapIndex)
+        .filter((value) => Number.isFinite(value) && value < sourceSignal.length);
+
+      const mappedSegments = (result.segments || []).map((segment) => {
+        const mappedStart = remapIndex(segment.start) ?? 1;
+        const mappedEndRaw = remapIndex(segment.end) ?? sourceSignal.length;
+        const mappedEnd = Math.max(mappedStart, Math.min(sourceSignal.length, mappedEndRaw));
+        return {
+          ...segment,
+          start: mappedStart,
+          end: mappedEnd,
+          length: Math.max(0, mappedEnd - mappedStart),
+        };
+      });
+
+      setRuptureResult({
+        ...result,
+        breakpoints: mappedBreakpoints,
+        breakpointsWithoutEnd: mappedBreakpointsWithoutEnd,
+        segments: mappedSegments,
+        sourceSignalLength: sourceSignal.length,
+        analyzedSignalLength: signal.length,
+        downsampleStride: stride,
+        requestedMinSize,
+        requestedJump,
+        effectiveMinSize,
+        effectiveJump,
+        requestedSmoothWindow,
+        effectiveSmoothWindow,
+        requestedMinGapSec: requestedMinGapSecSafe,
+        effectiveMinGap,
+        fastMode: ruptureFastMode,
+        envelopeMode: ruptureEnvelopeMode,
+      });
+    } catch (e) {
+      setRuptureError(e.message || "Impossible de lancer l'évaluation de rupture");
+      setRuptureResult(null);
+    } finally {
+      setRuptureLoading(false);
+    }
+  };
+
+  const ruptureBreakTrace = useMemo(() => {
+    if (!ruptureResult?.breakpointsWithoutEnd?.length || !saddleData?.times?.length || !ruptureInputSignal?.length) {
+      return null;
+    }
+
+    const signalValues = ruptureInputSignal;
+    const { min: yMin, max: yMax } = computeMinMax(signalValues);
+    const x = [];
+    const y = [];
+
+    ruptureResult.breakpointsWithoutEnd.forEach((bp) => {
+      const idx = Number(bp);
+      if (!Number.isFinite(idx) || idx <= 0 || idx >= saddleData.times.length) return;
+      const t = toDate(saddleData.times[idx]);
+      x.push(t, t, null);
+      y.push(yMin, yMax, null);
+    });
+
+    if (!x.length) return null;
+
+    return {
+      x,
+      y,
+      type: "scatter",
+      mode: "lines",
+      name: "Ruptures",
+      line: { color: "#ffffff", width: 2, dash: "dashdot" },
+      opacity: 0.9,
+    };
+  }, [ruptureResult, saddleData, ruptureInputSignal]);
+
+  const rupturePhaseOverlayTraces = useMemo(() => {
+    if (!rupturePhaseResult?.segments?.length || !saddleData?.times?.length || !ruptureInputSignal?.length) {
+      return [];
+    }
+
+    const tracesByPhase = {
+      pas: { x: [], y: [] },
+      trot: { x: [], y: [] },
+      galop: { x: [], y: [] },
+    };
+
+    rupturePhaseResult.segments.forEach((segment) => {
+      const phase = String(segment.predictedLabel || "").toLowerCase();
+      if (!tracesByPhase[phase]) return;
+      const start = Math.max(0, Number(segment.start) || 0);
+      const end = Math.min(ruptureInputSignal.length, Number(segment.end) || 0);
+      if (end <= start) return;
+      const xSlice = saddleData.times.slice(start, end).map(toDate);
+      const ySlice = ruptureInputSignal.slice(start, end);
+      if (!xSlice.length || !ySlice.length) return;
+      tracesByPhase[phase].x.push(...xSlice, null);
+      tracesByPhase[phase].y.push(...ySlice, null);
+    });
+
+    return Object.entries(tracesByPhase)
+      .filter(([, values]) => values.x.length > 0)
+      .map(([phase, values]) => ({
+        x: values.x,
+        y: values.y,
+        type: "scatter",
+        mode: "lines",
+        name: `Sous-phase ${phase}`,
+        line: { color: PHASE_COLORS[phase], width: 3 },
+        opacity: 0.9,
+      }));
+  }, [rupturePhaseResult, saddleData, ruptureInputSignal]);
 
   const topMotifPlots = useMemo(() => {
     if (!stumpyResult?.topMotifs?.length || !stumpyInput?.left?.length || !stumpyInput?.right?.length) return [];
@@ -1449,6 +1840,201 @@ export default function AnalyseAdhoc() {
                     </div>
                   ))}
               </div>
+            </div>
+          )}
+        </>
+      ) : activeStep === 2 ? (
+        <>
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "12px", display: "grid", gridTemplateColumns: "repeat(10, minmax(120px, 1fr))", gap: "8px", alignItems: "end" }}>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              Algo
+              <select value={ruptureAlgo} onChange={(e) => setRuptureAlgo(e.target.value)} style={selectStyle}>
+                <option value="pelt">PELT</option>
+                <option value="binseg">BinSeg</option>
+              </select>
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              Modèle
+              <select value={ruptureModel} onChange={(e) => setRuptureModel(e.target.value)} style={selectStyle}>
+                <option value="l2">l2</option>
+                <option value="l1">l1</option>
+                <option value="rbf">rbf (lent)</option>
+              </select>
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              Pénalité
+              <input type="number" min="0.1" step="0.1" value={rupturePenalty} onChange={(e) => setRupturePenalty(Number(e.target.value))} style={selectStyle} />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              Nb ruptures
+              <input type="number" min="1" step="1" value={ruptureNumBreaks} onChange={(e) => setRuptureNumBreaks(Number(e.target.value))} style={selectStyle} />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              minSize
+              <input type="number" min="2" step="1" value={ruptureMinSize} onChange={(e) => setRuptureMinSize(Number(e.target.value))} style={selectStyle} />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              jump
+              <input type="number" min="1" step="1" value={ruptureJump} onChange={(e) => setRuptureJump(Number(e.target.value))} style={selectStyle} />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              Enveloppe
+              <select value={ruptureEnvelopeMode} onChange={(e) => setRuptureEnvelopeMode(e.target.value)} style={selectStyle}>
+                <option value="rms">RMS</option>
+                <option value="abs">|x| lissé</option>
+                <option value="x2">x² lissé</option>
+              </select>
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              Lissage (pts)
+              <input type="number" min="1" step="2" value={ruptureSmoothWindow} onChange={(e) => setRuptureSmoothWindow(Number(e.target.value))} style={selectStyle} />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              Gap min (s)
+              <input type="number" min="0" step="0.05" value={ruptureMinGapSec} onChange={(e) => setRuptureMinGapSec(Number(e.target.value))} style={selectStyle} />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px", color: "#8b95a7" }}>
+              Mode rapide
+              <input type="checkbox" checked={ruptureFastMode} onChange={(e) => setRuptureFastMode(e.target.checked)} />
+            </label>
+          </div>
+
+          <div style={{ background: "#0f1419", borderRadius: "8px", padding: "12px", display: "flex", gap: "10px", alignItems: "center" }}>
+            <button
+              type="button"
+              onClick={runRuptureAnalysis}
+              disabled={!hasStep1Data || ruptureLoading}
+              style={{
+                height: "38px",
+                padding: "8px 14px",
+                borderRadius: "6px",
+                border: "1px solid #2a3042",
+                background: !hasStep1Data || ruptureLoading ? "#1a1f2e" : "#2f8cff",
+                color: "#e8edf8",
+                cursor: !hasStep1Data || ruptureLoading ? "not-allowed" : "pointer",
+              }}
+            >
+              {ruptureLoading ? "Analyse rupture..." : "Lancer évaluation rupture"}
+            </button>
+            <div style={{ fontSize: "12px", color: "#8b95a7" }}>
+              Axe {selectedAxis.toUpperCase()} • enveloppe {ruptureEnvelopeMode.toUpperCase()}
+            </div>
+            <button
+              type="button"
+              onClick={analyzeRuptureSubPhases}
+              disabled={!hasStep1Data || !ruptureResult || rupturePhaseBusy}
+              style={{
+                height: "38px",
+                padding: "8px 14px",
+                borderRadius: "6px",
+                border: "1px solid #2a3042",
+                background: !hasStep1Data || !ruptureResult || rupturePhaseBusy ? "#1a1f2e" : "#2f8cff",
+                color: "#e8edf8",
+                cursor: !hasStep1Data || !ruptureResult || rupturePhaseBusy ? "not-allowed" : "pointer",
+              }}
+            >
+              {rupturePhaseBusy ? "Classement sous-phases..." : "Classer sous-phases (pas/trot/galop)"}
+            </button>
+          </div>
+
+          {rupturePhaseInfo && (
+            <div style={{ background: "#0f1419", borderRadius: "8px", padding: "10px", color: "#8b95a7", fontSize: "12px" }}>
+              {rupturePhaseInfo}
+            </div>
+          )}
+
+          {ruptureModel === "rbf" && (
+            <div style={{ background: "#0f1419", borderRadius: "8px", padding: "10px", color: "#ffd166", fontSize: "12px" }}>
+              Modèle rbf = plus précis sur des variations non linéaires, mais nettement plus lent. Un jump minimal de 5 est appliqué automatiquement.
+            </div>
+          )}
+
+          {ruptureError && (
+            <div style={{ background: "#0f1419", borderRadius: "8px", padding: "10px", color: "#ef476f", fontSize: "12px" }}>
+              {ruptureError}
+            </div>
+          )}
+
+          {!hasStep1Data && (
+            <div style={{ background: "#0f1419", borderRadius: "8px", padding: "14px", color: "#8b95a7" }}>
+              Charge d'abord un échantillon pour lancer l'évaluation rupture.
+            </div>
+          )}
+
+          {hasStep1Data && (
+            <Plot
+              data={[
+                {
+                  x: saddleData.times.map(toDate),
+                  y: ruptureInputSignal,
+                  name: `Enveloppe ${ruptureEnvelopeMode.toUpperCase()} (${selectedAxis === "a" ? "A" : `acc${selectedAxis.toUpperCase()}`})`,
+                  type: "scatter",
+                  mode: "lines",
+                  line: { color: "#8ef4af" },
+                },
+                ...rupturePhaseOverlayTraces,
+                ...(ruptureBreakTrace ? [ruptureBreakTrace] : []),
+              ]}
+              layout={{
+                ...baseLayout,
+                title: "Étape 3 — Évaluation rupture (changepoints)",
+                yaxis: { title: `Enveloppe ${ruptureEnvelopeMode.toUpperCase()}`, gridcolor: "#2a3042" },
+              }}
+              style={{ width: "100%" }}
+              config={{ displaylogo: false, responsive: true }}
+            />
+          )}
+
+          {rupturePhaseResult?.segments?.length > 0 && (
+            <div style={{ background: "#0f1419", borderRadius: "8px", padding: "12px", display: "grid", gap: "8px", color: "#8b95a7", fontSize: "12px" }}>
+              <div>
+                Sous-phases classées: {rupturePhaseResult.segments.length} • pas {rupturePhaseResult.counts?.pas || 0} • trot {rupturePhaseResult.counts?.trot || 0} • galop {rupturePhaseResult.counts?.galop || 0} • inconnu {rupturePhaseResult.counts?.inconnu || 0}
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(240px, 1fr))", gap: "8px" }}>
+                {rupturePhaseResult.segments.map((segment) => (
+                  <div key={`subphase-${segment.id}`} style={{ border: "1px solid #2a3042", borderRadius: "6px", padding: "8px" }}>
+                    <div>
+                      #{segment.id} • {segment.predictedLabel.toUpperCase()} • conf {(segment.confidence * 100).toFixed(1)}%
+                    </div>
+                    <div>
+                      t={segment.startTimeSec.toFixed(2)}s → {segment.endTimeSec.toFixed(2)}s • n={segment.length}
+                    </div>
+                    <div>
+                      scores: pas {segment.scores.pas.toFixed(2)} • trot {segment.scores.trot.toFixed(2)} • galop {segment.scores.galop.toFixed(2)}
+                    </div>
+                    <div>
+                      couverture {(segment.coverageRatio * 100).toFixed(1)}% • motifs matchés {segment.matchedCount}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {ruptureResult && (
+            <div style={{ background: "#0f1419", borderRadius: "8px", padding: "12px", display: "grid", gap: "6px", color: "#8b95a7", fontSize: "12px" }}>
+              <div>Algo: {ruptureResult.algo} • Modèle: {ruptureResult.model}</div>
+              {ruptureResult.algo === "binseg" && (
+                <div>Mode BinSeg: {ruptureResult.binsegMode === "pen" ? "penalty" : "nb ruptures"}</div>
+              )}
+              <div>Ruptures détectées: {ruptureResult.breakpointsWithoutEnd?.length || 0}</div>
+              <div>Ruptures brutes: {ruptureResult.rawBreakpointsCount || ruptureResult.breakpointsWithoutEnd?.length || 0}</div>
+              <div>Assist proche zéro: {ruptureResult.assistLowEnergy ? `ON (+${ruptureResult.assistBreakpointsCount || 0})` : "OFF"}</div>
+              {ruptureResult.maxBreaks && ruptureResult.algo === "binseg" && (
+                <div>Max théorique (binseg): {ruptureResult.maxBreaks}</div>
+              )}
+              <div>Breakpoints: {(ruptureResult.breakpointsWithoutEnd || []).join(", ") || "aucun"}</div>
+              <div>Segments: {(ruptureResult.segments || []).length}</div>
+              <div>Signal: enveloppe {ruptureResult.envelopeMode?.toUpperCase?.() || ruptureEnvelopeMode.toUpperCase()}</div>
+              <div>Enveloppe (lissage): {ruptureResult.requestedSmoothWindow}→{ruptureResult.effectiveSmoothWindow} pts • Gap min: {ruptureResult.requestedMinGapSec.toFixed(2)}s ({ruptureResult.effectiveMinGap} pts)</div>
+              {ruptureResult.fastMode && ruptureResult.downsampleStride > 1 && (
+                <div>
+                  Analyse accélérée: 1 point / {ruptureResult.downsampleStride} (signal {ruptureResult.sourceSignalLength} → {ruptureResult.analyzedSignalLength}) • minSize {ruptureResult.requestedMinSize}→{ruptureResult.effectiveMinSize} • jump {ruptureResult.requestedJump}→{ruptureResult.effectiveJump}
+                </div>
+              )}
+              {!ruptureResult.fastMode && (
+                <div>Mode précision: sans sous-échantillonnage.</div>
+              )}
             </div>
           )}
         </>

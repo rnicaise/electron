@@ -1,2 +1,3 @@
 numpy>=1.26
 stumpy>=1.12
+ruptures>=1.1.9
